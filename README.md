@@ -6,7 +6,9 @@ pytorch implementation (by ChatGPT 5.5, 5.6, and 6) of many cryo-EM softwares. R
 
 pytorch, numpy, mrcfile, tifffile, imagecodecs, matplotlib
 
-For unbend_pytorch_v2, nvidia-nvimgcodec-cu12[nvtiff], and nvidia-nvjpeg2k-cu12 is needed.
+For unbend_pytorch_v2, nvidia-nvimgcodec-cu12[nvtiff], and nvidia-nvjpeg2k-cu12 are needed.
+
+For relion-pytorch, starfile, pandas, scipy are needed.
 
 # Contents
 
@@ -14,23 +16,17 @@ For unbend_pytorch_v2, nvidia-nvimgcodec-cu12[nvtiff], and nvidia-nvjpeg2k-cu12 
 
    [unbend_pytorch_v2.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/unbend_pytorch_v2.py) 
 
-2. The pytorch-implementation of [ctffind 4.1.8](https://grigoriefflab.umassmed.edu/ctffind4) and [ctftilt](https://grigoriefflab.umassmed.edu/ctf_estimation_ctffind_ctftilt)
+2. The pytorch-implementation of [ctffind 4.1.8](https://grigoriefflab.umassmed.edu/ctffind4):  [ctffind4_pytorch_no_cudnn.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind4_pytorch_no_cudnn.py)
 
-   [ctffind_ctftilt_pytorch.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind_ctftilt_pytorch.py)
-   
-3. The pytorch-implementation of [ctffind 5](https://elifesciences.org/reviewed-preprints/97227v2)
+   and [ctffind 5](https://elifesciences.org/reviewed-preprints/97227v2): [ctffind5_pytorch_cuda.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch_cuda.py)
 
-   [ctffind5_pytorch.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch.py)
+3. The pytorch-implementation of cisTEM-simulate is here: https://github.com/homurachan/cisTEM_simulate_pytorch
 
-6. The pytorch-implementation of cisTEM-simulate is here: https://github.com/homurachan/cisTEM_simulate_pytorch
-
-7. The pytorch-implementation of [SIRM-RELION](https://github.com/homurachan/SIRM_RELION)
-
-   [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
+4. The pytorch-implementation of [SIRM-RELION](https://github.com/homurachan/SIRM_RELION): [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
 
 ## Update 20261204
 
-Upload faster version of [ctffind4_pytorch_no_cudnn.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind4_pytorch_no_cudnn.py) and [ctffind5_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch_cuda.py) . Ctffind4-pytorch is 20% faster, and ctffind5-pytorch is 3x faster.
+Upload faster version of [ctffind4_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind4_pytorch_no_cudnn.py) and [ctffind5_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch_cuda.py) . Ctffind4-pytorch is 20% faster, and ctffind5-pytorch is 3x faster.
 
 ## Update 20261124
 
