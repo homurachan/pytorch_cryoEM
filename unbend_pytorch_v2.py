@@ -27,7 +27,7 @@ Dependencies:
     torch
     mrcfile
     tifffile          # TIFF metadata and CPU decode fallback
-    imagecodecs       # CPU decode fallback for compressed TIFF variants
+    imagecodecs       # EER CPU decode and compressed TIFF fallback
     nvidia-nvimgcodec-cu12[nvtiff]  # optional nvTIFF GPU decode (CUDA 12)
 
 Supported input:
@@ -35,6 +35,14 @@ Supported input:
     (.tif/.tiff). Multi-page TIFF stacks are read frame-by-frame. On CUDA,
     nvTIFF GPU decoding is attempted first and automatically falls back to
     tifffile/imagecodecs if unavailable, unsupported, or out of GPU memory.
+    EER (.eer/.ecc): TIFF-container 7-bit EER (65001 and 65002), rendered
+    at physical or 2x resolution into grouped frames. EER decoding uses
+    imagecodecs on CPU, independently of the ordinary TIFF nvTIFF backend.
+    Grouped counts can be streamed or cached in CPU/GPU memory; gain is applied
+    after grouping, without any added image/gain flips. Dose and frame-selection
+    options refer to the grouped frames. --pixel-size is the rendered input
+    pixel size, as for TIFF; --eer-pixel-size-mode physical accepts the physical
+    detector pixel size explicitly (compatibility with EER support version 1.0.0).
 
 Batch and multi-GPU input:
     Quote a file glob such as "*.tif" and use an output directory. One
@@ -43,7 +51,7 @@ Batch and multi-GPU input:
     so separate processes never import PyTorch from NFS simultaneously.
 
 Not supported without extra decoders:
-    EER movie decoding and DM4 gain/dark references.
+    Legacy non-TIFF EER, 8-bit EER (65000), 4x EER rendering, and DM4 references.
 
 The implementation keeps the original algorithmic structure:
   1. dark/gain correction, optional outlier replacement and anisotropic
@@ -83,6 +91,8 @@ import torch.nn.functional as F
 Tensor = torch.Tensor
 EPS = 1.0e-12
 _LOG_PREFIX = ""
+EER_SUPPORT_VERSION = "1.0.1"
+_EER_IMAGECODECS = None
 
 
 def set_log_prefix(prefix: str) -> None:
@@ -128,6 +138,10 @@ def is_tiff_path(path: str | Path) -> bool:
     return Path(path).suffix.lower() in {".tif", ".tiff"}
 
 
+def is_eer_path(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in {".eer", ".ecc"}
+
+
 def _import_tifffile():
     try:
         import tifffile  # type: ignore
@@ -151,11 +165,13 @@ def _decode_tiff_array(read_callable, path: str | Path) -> np.ndarray:
         ) from exc
 
 
-def read_reference_image(path: Optional[str], expected_shape: Tuple[int, int]) -> Optional[np.ndarray]:
+def read_reference_image(
+    path: Optional[str], expected_shape: Optional[Tuple[int, int]]
+) -> Optional[np.ndarray]:
     if not path:
         return None
     ref_path = Path(path)
-    if is_tiff_path(ref_path):
+    if is_tiff_path(ref_path) or ref_path.suffix.lower() == ".gain":
         tifffile = _import_tifffile()
         with tifffile.TiffFile(str(ref_path)) as tif:
             if len(tif.pages) > 1 and len(tif.pages[0].shape) == 2:
@@ -164,7 +180,7 @@ def read_reference_image(path: Optional[str], expected_shape: Tuple[int, int]) -
                 arr = _decode_tiff_array(lambda: tif.asarray(), ref_path)
                 if arr.ndim == 3 and arr.shape[0] == 1:
                     arr = arr[0]
-        if arr.ndim != 2 or tuple(arr.shape) != expected_shape:
+        if arr.ndim != 2 or (expected_shape is not None and tuple(arr.shape) != expected_shape):
             raise ValueError(f"Reference {path} has shape {arr.shape}; expected {expected_shape}")
         return np.asarray(arr, dtype=np.float32)
 
@@ -174,9 +190,268 @@ def read_reference_image(path: Optional[str], expected_shape: Tuple[int, int]) -
             if arr.shape[0] != 1:
                 raise ValueError(f"Reference {path} must contain one image, got shape {arr.shape}")
             arr = arr[0]
-        if arr.ndim != 2 or tuple(arr.shape) != expected_shape:
+        if arr.ndim != 2 or (expected_shape is not None and tuple(arr.shape) != expected_shape):
             raise ValueError(f"Reference {path} has shape {arr.shape}; expected {expected_shape}")
         return np.asarray(arr, dtype=np.float32)
+
+
+def _import_eer_imagecodecs():
+    """Check the actual native decoder API, not just the package version."""
+    global _EER_IMAGECODECS
+    if _EER_IMAGECODECS is not None:
+        return _EER_IMAGECODECS
+    try:
+        import imagecodecs  # type: ignore
+
+        if not imagecodecs.EER.available:
+            raise RuntimeError("this imagecodecs build has no EER codec")
+        # Published EER format example, also used in imagecodecs' own tests.
+        # Check both corrected subpixel placement and additive uint16 output.
+        sample = b"\x03\x1b\xfc\xb1\x35\xfb"
+        probe = np.zeros((40, 32), dtype=np.uint16)
+        for _ in range(2):
+            imagecodecs.eer_decode(sample, probe.shape, 7, 1, 1, superres=1, out=probe)
+        coords = ((0, 7), (3, 3), (29, 18), (39, 14))
+        if int(probe.sum()) != 8 or any(probe[y, x] != 2 for y, x in coords):
+            raise RuntimeError("EER decoder failed the subpixel/accumulation compatibility check")
+    except Exception as exc:
+        raise RuntimeError(
+            "EER input requires imagecodecs with corrected super-resolution and additive "
+            "uint16 decoding (2025.11.11 or newer). Install a version compatible with "
+            "your Python/NumPy environment. Ordinary TIFF nvTIFF support cannot decode EER. "
+            f"Original error: {exc}"
+        ) from exc
+    _EER_IMAGECODECS = imagecodecs
+    return imagecodecs
+
+
+class EERMovieReader:
+    """Index TIFF-container EER; decode raw bitstreams directly into grouped counts.
+
+    No dense hardware-frame stack is created. Raw strips belonging to one
+    hardware frame are concatenated before calling the native CPU decoder.
+    This also avoids depending on tifffile's version-specific superres API.
+    """
+
+    def __init__(self, filename: str, grouping: int = 40, upsampling: int = 1,
+                 remainder: str = "drop") -> None:
+        if not 1 <= grouping <= 65535:
+            raise ValueError("--eer-grouping must be between 1 and 65535")
+        if upsampling not in (1, 2):
+            raise ValueError("--eer-upsampling must be 1 or 2; 4x rendering is not supported")
+        if remainder not in ("drop", "error"):
+            raise ValueError("--eer-remainder must be drop or error")
+        self.filename = filename
+        self.grouping = grouping
+        self.upsampling = upsampling
+        self._fh = None
+        self._frames: list[Tuple[int, Tuple[int, ...], Tuple[int, ...]]] = []
+        tifffile = _import_tifffile()
+        file_size = os.path.getsize(filename)
+        try:
+            tif = tifffile.TiffFile(filename)
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot open {filename} as TIFF-container EER. Legacy non-TIFF EER "
+                "is not supported; convert it with a compatible external reader."
+            ) from exc
+        skipped_integrated = 0
+        signature = None
+        with tif:
+            if tif.byteorder != "<":
+                raise ValueError("EER decoding currently requires a little-endian TIFF container")
+            for page_index, page in enumerate(tif.pages):
+                compression = int(page.compression)
+                if page_index == 0 and compression == 1:
+                    skipped_integrated = 1
+                    continue
+                if compression == 65000:
+                    raise ValueError(
+                        "8-bit EER compression 65000 is not supported by this build: its "
+                        "overflow-code layout differs from the imagecodecs decoder. "
+                        "Convert with a compatible RELION reader first."
+                    )
+                if compression not in (65001, 65002):
+                    raise ValueError(f"EER page {page_index}: unsupported compression {compression}")
+                width, height = int(page.imagewidth), int(page.imagelength)
+                if width <= 0 or height <= 0 or page.is_tiled:
+                    raise ValueError(f"EER page {page_index}: expected a positive-size stripped image")
+                if (int(page.bitspersample) != 1 or int(page.samplesperpixel) != 1
+                        or int(page.fillorder) != 1 or int(page.predictor) != 1):
+                    raise ValueError(f"EER page {page_index}: unsupported sample/bit-order/predictor layout")
+                if compression == 65001:
+                    skipbits, horzbits, vertbits = 7, 2, 2
+                else:
+                    skipbits = self._tag_int(page, 65007)
+                    horzbits = self._tag_int(page, 65008)
+                    # Early prototypes may omit the vertical-depth tag.
+                    vertbits = self._tag_int(page, 65009, default=horzbits)
+                if skipbits != 7 or horzbits != vertbits or horzbits not in (1, 2):
+                    raise ValueError(
+                        f"EER page {page_index}: unsupported encoding "
+                        f"{skipbits}+{horzbits}+{vertbits}; expected 7+2+2 or 7+1+1"
+                    )
+                current = (width, height, compression, skipbits, horzbits, vertbits)
+                if signature is None:
+                    signature = current
+                elif current != signature:
+                    raise ValueError("EER hardware frames have inconsistent dimensions or encoding")
+                offsets = tuple(int(v) for v in page.dataoffsets)
+                bytecounts = tuple(int(v) for v in page.databytecounts)
+                if not offsets or len(offsets) != len(bytecounts):
+                    raise ValueError(f"EER page {page_index}: invalid strip index")
+                for offset, count in zip(offsets, bytecounts):
+                    if offset < 0 or count <= 0 or offset + count > file_size:
+                        raise ValueError(f"EER page {page_index}: strip extends outside the file")
+                if sum(bytecounts) % 2:
+                    raise ValueError(f"EER page {page_index}: odd-length EER payload is unsupported")
+                self._frames.append((page_index, offsets, bytecounts))
+        if signature is None or not self._frames:
+            raise ValueError("EER file contains no supported hardware frames")
+        (self.physical_width, self.physical_height, self.compression,
+         self.skipbits, self.horzbits, self.vertbits) = signature
+        self.width = self.physical_width * upsampling
+        self.height = self.physical_height * upsampling
+        self.raw_n_frames = len(self._frames)
+        self.n_frames, self.dropped_frames = divmod(self.raw_n_frames, grouping)
+        if self.n_frames == 0:
+            raise ValueError(
+                f"EER has {self.raw_n_frames} hardware frames, fewer than --eer-grouping {grouping}"
+            )
+        if self.dropped_frames and remainder == "error":
+            raise ValueError(
+                f"EER has {self.dropped_frames} leftover hardware frames; choose a grouping "
+                "that divides the count or explicitly use --eer-remainder drop"
+            )
+        self.codec = _import_eer_imagecodecs()
+        self._fh = open(filename, "rb")
+        log(
+            f"EER: {self.raw_n_frames} hardware frames -> {self.n_frames} grouped frames "
+            f"({grouping} per frame), {self.width}x{self.height}, {upsampling}x rendering"
+        )
+        log("EER decoder: CPU imagecodecs; TIFF container: tifffile; no image/gain flips")
+        if skipped_integrated:
+            log("  EER: excluded the first integrated TIFF image from the hardware-frame index")
+        if self.dropped_frames:
+            log(f"  EER: dropping {self.dropped_frames} trailing hardware frames (--eer-remainder drop)")
+
+    @staticmethod
+    def _tag_int(page, code: int, default: Optional[int] = None) -> int:
+        tag = page.tags.get(code)
+        if tag is None:
+            if default is not None:
+                return default
+            raise ValueError(f"EER page {page.index}: missing required tag {code}")
+        value = tag.value
+        if isinstance(value, (tuple, list)):
+            if len(value) != 1:
+                raise ValueError(f"EER page {page.index}: tag {code} must contain one value")
+            value = value[0]
+        return int(value)
+
+    def render_group(self, index: int, out: Optional[np.ndarray] = None) -> np.ndarray:
+        if not 0 <= index < self.n_frames:
+            raise IndexError(index)
+        if self._fh is None:
+            raise RuntimeError("EER reader is closed")
+        shape = (self.height, self.width)
+        if out is None:
+            out = np.zeros(shape, dtype=np.uint16)
+        else:
+            if out.shape != shape or out.dtype != np.uint16 or not out.flags.c_contiguous:
+                raise ValueError("EER output must be a contiguous uint16 array at the rendered size")
+            out.fill(0)
+        start = index * self.grouping
+        for raw_index in range(start, start + self.grouping):
+            page_index, offsets, bytecounts = self._frames[raw_index]
+            strips = []
+            for offset, count in zip(offsets, bytecounts):
+                self._fh.seek(offset)
+                data = self._fh.read(count)
+                if len(data) != count:
+                    raise ValueError(f"EER page {page_index}: truncated strip while reading")
+                strips.append(data)
+            payload = strips[0] if len(strips) == 1 else b"".join(strips)
+            try:
+                self.codec.eer_decode(
+                    payload, shape, self.skipbits, self.horzbits, self.vertbits,
+                    superres=self.upsampling - 1, out=out,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"EER decode failed in hardware frame {raw_index + 1} "
+                    f"(TIFF page {page_index}, grouped frame {index + 1}): {exc}"
+                ) from exc
+        # Each supported hardware frame has at most one event per physical
+        # pixel. grouping <= 65535 therefore bounds uint16 accumulation.
+        return out
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
+def read_eer_gain(path: Optional[str], reader: EERMovieReader,
+                  mode: str = "multiply") -> Optional[np.ndarray]:
+    """Prepare a grouped-frame gain, without changing any axis orientation."""
+    if mode not in ("multiply", "relion"):
+        raise ValueError("--eer-gain-mode must be multiply or relion")
+    gain = read_reference_image(path, None)
+    if gain is None:
+        return None
+    if not np.isfinite(gain).all() or (gain < 0).any() or not (gain > 0).any():
+        raise ValueError("EER gain must be finite, nonnegative, and contain positive pixels")
+    physical = (reader.physical_height, reader.physical_width)
+    rendered = (reader.height, reader.width)
+    if gain.shape == rendered:
+        gain = gain.copy()
+    elif reader.upsampling == 2 and gain.shape == physical:
+        gain = np.repeat(np.repeat(gain, 2, axis=0), 2, axis=1)
+    elif (mode == "relion" and reader.upsampling == 1
+          and gain.shape == (physical[0] * 2, physical[1] * 2)):
+        # Match RELION's size reduction before the normalized reciprocal.
+        gain = gain.reshape(physical[0], 2, physical[1], 2).sum(axis=(1, 3))
+    else:
+        raise ValueError(
+            f"EER gain {path} has shape {gain.shape}; expected {rendered}"
+            + (f" or physical detector shape {physical}" if reader.upsampling == 2 else "")
+            + ". A 2x reference can be reduced for 1x rendering with --eer-gain-mode relion."
+        )
+    if mode == "relion" and Path(str(path)).suffix.lower() != ".gain":
+        positive = gain > 0
+        mean = float(gain.mean(dtype=np.float64))
+        gain[positive] = mean / gain[positive]
+        log("EER gain: normalized reciprocal (RELION MRC convention), applied after grouping")
+    else:
+        log("EER gain: multiplication, applied after grouping")
+    if not np.isfinite(gain).all():
+        raise ValueError("EER gain conversion produced non-finite values")
+    return np.asarray(gain, dtype=np.float32)
+
+
+def replace_eer_gain_defects(image: Tensor, bad: Tensor) -> Tensor:
+    """Fill zero-gain pixels from valid neighbours after frame grouping/gain.
+
+    This deterministic interpolation is separate from the retained cisTEM
+    intensity-outlier operation; it is not RELION's random defect replacement.
+    """
+    valid = ~bad
+    weights = valid.to(image.dtype)[None, None]
+    values = torch.where(valid, image, torch.zeros_like(image))[None, None]
+    result = image.clone()
+    remaining = bad.clone()
+    for kernel in (3, 5, 9, 17):
+        counts = F.avg_pool2d(weights, kernel, stride=1, padding=kernel // 2)[0, 0]
+        sums = F.avg_pool2d(values, kernel, stride=1, padding=kernel // 2)[0, 0]
+        usable = remaining & (counts > 0)
+        result = torch.where(usable, sums / counts.clamp_min(EPS), result)
+        remaining = remaining & ~usable
+        if not bool(remaining.any()):
+            break
+    if bool(remaining.any()):
+        result = torch.where(remaining, image[valid].mean(), result)
+    return result
 
 
 def infer_mrc_pixel_size(mrc: mrcfile.mrcfile.MrcFile) -> Optional[float]:
@@ -276,7 +551,7 @@ def _looks_like_cuda_oom(exc: BaseException) -> bool:
 
 
 class MovieSource:
-    """MRC or TIFF movie with on-demand preprocessing.
+    """MRC, TIFF, or grouped EER movie with on-demand preprocessing.
 
     MRC files are memory-mapped through mrcfile. TIFF metadata and the CPU
     fallback are handled by tifffile/imagecodecs. For ordinary multi-page
@@ -298,18 +573,32 @@ class MovieSource:
         magnification_major: float = 1.0,
         magnification_minor: float = 1.0,
         tiff_decoder: str = "auto",
+        eer_grouping: int = 40,
+        eer_upsampling: int = 1,
+        eer_remainder: str = "drop",
+        eer_cache: str = "stream",
+        eer_gain_mode: str = "multiply",
     ) -> None:
         ext = Path(filename).suffix.lower()
-        if ext in {".eer", ".dm4"}:
+        if ext == ".dm4":
             raise ValueError(f"{ext} input is not supported. Convert the movie to MRC or TIFF first.")
         if tiff_decoder not in {"auto", "nvtiff", "cpu"}:
             raise ValueError("tiff_decoder must be one of: auto, nvtiff, cpu")
 
         self.filename = filename
         self.device = device
-        self.kind = "tiff" if is_tiff_path(filename) else "mrc"
+        self.kind = "eer" if is_eer_path(filename) else ("tiff" if is_tiff_path(filename) else "mrc")
         self._mrc = None
         self._tiff = None
+        self._eer: Optional[EERMovieReader] = None
+        self._eer_stack_cache: Optional[np.ndarray | Tensor] = None
+        self._eer_cache_initialized = False
+        self._eer_cache_requested = eer_cache
+        self._eer_cache_active = "stream"
+        self._eer_bad_gain: Optional[Tensor] = None
+        self.eer_upsampling = eer_upsampling if self.kind == "eer" else 1
+        if self.kind == "eer" and eer_cache not in ("stream", "cpu", "gpu"):
+            raise ValueError("--eer-cache must be stream, cpu or gpu")
         self._tiff_mode = ""
         self._tiff_series = None
         self._tiff_stack_cache: Optional[np.ndarray] = None
@@ -326,7 +615,12 @@ class MovieSource:
         self._nv_decode_params = None
         self._nvtiff_frame_cache: dict[int, Tensor] = {}
 
-        if self.kind == "mrc":
+        if self.kind == "eer":
+            self._eer = EERMovieReader(filename, eer_grouping, eer_upsampling, eer_remainder)
+            self.n_frames = self._eer.n_frames
+            self.height, self.width = self._eer.height, self._eer.width
+            self._shape = (self.n_frames, self.height, self.width)
+        elif self.kind == "mrc":
             self._mrc = mrcfile.mmap(filename, mode="r", permissive=True)
             data = self._mrc.data
             if data.ndim == 2:
@@ -396,10 +690,18 @@ class MovieSource:
             self._shape = (int(self.n_frames), int(self.height), int(self.width))
 
         expected = (self.height, self.width)
-        gain_np = read_reference_image(gain_filename, expected)
-        dark_np = read_reference_image(dark_filename, expected)
+        try:
+            gain_np = (read_eer_gain(gain_filename, self._eer, eer_gain_mode)
+                       if self._eer is not None else read_reference_image(gain_filename, expected))
+            dark_np = read_reference_image(dark_filename, expected)
+        except Exception:
+            self.close()
+            raise
         self.gain = None if gain_np is None else torch.as_tensor(gain_np.copy(), device=self.device)
         self.dark = None if dark_np is None else torch.as_tensor(dark_np.copy(), device=self.device)
+        if self._eer is not None and gain_np is not None and bool((gain_np == 0).any()):
+            self._eer_bad_gain = torch.as_tensor(gain_np == 0, device=self.device)
+            log(f"EER gain: {int((gain_np == 0).sum())} zero-gain pixels will be interpolated after grouping")
         self.replace_outliers = replace_outliers
         self.mag_angle = magnification_angle
         self.mag_major = magnification_major
@@ -425,6 +727,62 @@ class MovieSource:
     @property
     def tiff_backend(self) -> str:
         return self._tiff_backend
+
+    @property
+    def eer_cache_mode(self) -> str:
+        return self._eer_cache_active
+
+    def _initialize_eer_cache(self) -> None:
+        if self._eer_cache_initialized or self._eer is None:
+            return
+        self._eer_cache_initialized = True
+        mode = self._eer_cache_requested
+        if mode == "stream":
+            log("EER storage: streaming grouped frames (no dense hardware-frame stack)")
+            return
+        if mode == "gpu" and self.device.type != "cuda":
+            log("EER GPU cache requested on a non-CUDA device; falling back to streaming")
+            return
+        size_gib = math.prod(self._shape) * 2 / (1024 ** 3)
+        log(f"EER storage: preparing {mode.upper()} uint16 grouped-frame cache ({size_gib:.3f} GiB)")
+        allocation_failed = False
+        try:
+            if mode == "gpu":
+                self._eer_stack_cache = torch.empty(self._shape, dtype=torch.uint16, device=self.device)
+            else:
+                self._eer_stack_cache = np.empty(self._shape, dtype=np.uint16)
+            for index in range(self.n_frames):
+                if mode == "cpu":
+                    self._eer.render_group(index, out=self._eer_stack_cache[index])
+                else:
+                    counts = self._eer.render_group(index)
+                    self._eer_stack_cache[index].copy_(torch.from_numpy(counts))
+                if (index + 1) % 10 == 0 or index + 1 == self.n_frames:
+                    log(f"  cached EER grouped frame {index + 1}/{self.n_frames}")
+            self._eer_cache_active = mode
+        except (MemoryError, RuntimeError) as exc:
+            if not isinstance(exc, MemoryError) and not _looks_like_cuda_oom(exc):
+                raise
+            allocation_failed = True
+            self._eer_stack_cache = None
+            log(f"EER cache could not fit in memory; falling back to streaming: {exc}")
+        # Release outside the exception handler, after tracebacks are detached.
+        if allocation_failed:
+            gc.collect()
+            release_memory(self.device)
+
+    def _eer_frame(self, index: int) -> Tensor:
+        assert self._eer is not None
+        self._initialize_eer_cache()
+        if isinstance(self._eer_stack_cache, Tensor):
+            # Never let gain, mean removal or downstream in-place alignment
+            # mutate the reusable, uncorrected count cache.
+            return self._eer_stack_cache[index].to(dtype=torch.float32, copy=True)
+        if self._eer_stack_cache is not None:
+            counts = self._eer_stack_cache[index]
+        else:
+            counts = self._eer.render_group(index)
+        return self._cpu_array_to_device_tensor(counts, index)
 
     def _initialize_nvtiff_backend(self) -> None:
         if self._tiff_decoder_requested == "cpu":
@@ -535,6 +893,9 @@ class MovieSource:
         release_memory(self.device)
 
     def close(self) -> None:
+        self._eer_stack_cache = None
+        if self._eer is not None:
+            self._eer.close()
         self._nvtiff_frame_cache.clear()
         self._nv_decode_params = None
         self._nv_codestream = None
@@ -646,7 +1007,9 @@ class MovieSource:
         if not 0 <= index < self.n_frames:
             raise IndexError(index)
 
-        if self.kind == "mrc":
+        if self.kind == "eer":
+            image = self._eer_frame(index)
+        elif self.kind == "mrc":
             assert self._mrc is not None
             raw = self._mrc.data if self._mrc.data.ndim == 2 else self._mrc.data[index]
             image = self._cpu_array_to_device_tensor(raw, index)
@@ -690,6 +1053,8 @@ class MovieSource:
             image = image - self.dark
         if self.gain is not None:
             image = image * self.gain
+        if self._eer_bad_gain is not None:
+            image = replace_eer_gain_defects(image, self._eer_bad_gain)
         if self.replace_outliers:
             image = replace_outliers_with_local_mean(image)
         if self.mag_grid is not None:
@@ -2980,15 +3345,16 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "GPU PyTorch motion correction and patch-based distortion correction "
-            "for MRC/TIFF movies, with persistent one-stack-per-GPU batch scheduling."
+            "for MRC/TIFF/EER movies, with persistent one-stack-per-GPU batch scheduling."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument("--version", action="version", version=f"unbend_pytorch_v2 EER {EER_SUPPORT_VERSION}")
     parser.add_argument(
         "input",
         help=(
-            "Input MRC/MRCS or TIFF movie stack, or a quoted glob such as "
-            "'*.tif'. A glob/batch uses OUTPUT as a directory."
+            "Input MRC/MRCS, TIFF, or EER movie, or a quoted glob such as "
+            "'*.eer'. A glob/batch uses OUTPUT as a directory."
         ),
     )
     parser.add_argument(
@@ -3002,9 +3368,38 @@ def make_parser() -> argparse.ArgumentParser:
         "--pixel-size",
         type=float,
         required=True,
-        help="Input physical pixel size in Angstrom",
+        help="Input frame pixel size in Angstrom, including EER after rendering; "
+             "use --eer-pixel-size-mode physical to specify the detector pixel size instead",
     )
     parser.add_argument("--output-binning", type=float, default=1.0)
+    parser.add_argument(
+        "--eer-grouping", type=int, default=40,
+        help="EER hardware frames summed into one processing frame (1..65535)",
+    )
+    parser.add_argument(
+        "--eer-upsampling", type=int, choices=(1, 2), default=1,
+        help="EER rendering: 1 = physical pixels, 2 = 2x linear super-resolution",
+    )
+    parser.add_argument(
+        "--eer-pixel-size-mode", choices=("rendered", "physical"), default="rendered",
+        help="EER --pixel-size convention: rendered matches TIFF/MRC input pixels; "
+             "physical divides by --eer-upsampling (the EER v1.0.0 convention)",
+    )
+    parser.add_argument(
+        "--eer-remainder", choices=("drop", "error"), default="drop",
+        help="EER trailing incomplete group: drop with a log message, or stop with an error",
+    )
+    parser.add_argument(
+        "--eer-cache", choices=("stream", "cpu", "gpu"), default="stream",
+        help="EER grouped uint16 counts: render on demand, cache in RAM, or cache on CUDA; "
+             "cache allocation failure falls back to streaming. Decoding itself stays on CPU",
+    )
+    parser.add_argument(
+        "--eer-gain-mode", choices=("multiply", "relion"), default="multiply",
+        help="EER only: multiply preserves the existing --gain convention; relion uses "
+             "mean(gain)/gain for non-.gain references and multiplication for .gain TIFF. "
+             "Applied after grouping, without flips",
+    )
 
     device_group = parser.add_mutually_exclusive_group()
     device_group.add_argument(
@@ -3240,10 +3635,15 @@ def make_parser() -> argparse.ArgumentParser:
         default=300.0,
         choices=(100.0, 200.0, 300.0),
     )
-    parser.add_argument("--exposure-per-frame", type=float, default=1.0)
+    parser.add_argument(
+        "--exposure-per-frame", type=float, default=1.0,
+        help="Dose in electrons/A^2 per processing frame; for EER this is per GROUPED frame",
+    )
     parser.add_argument("--pre-exposure", type=float, default=0.0)
-    parser.add_argument("--first-frame", type=int, default=1)
-    parser.add_argument("--last-frame", type=int, default=0, help="0 means final frame")
+    parser.add_argument("--first-frame", type=int, default=1,
+                        help="First frame in the final sum (1-based; grouped frame for EER)")
+    parser.add_argument("--last-frame", type=int, default=0,
+                        help="Last frame in the final sum; 0 means final frame (grouped frame for EER)")
     parser.add_argument(
         "--save-aligned-frames",
         default=None,
@@ -3288,6 +3688,11 @@ def run_single(args: argparse.Namespace) -> int:
         magnification_major=args.mag_distortion_major,
         magnification_minor=args.mag_distortion_minor,
         tiff_decoder=args.tiff_decoder,
+        eer_grouping=args.eer_grouping,
+        eer_upsampling=args.eer_upsampling,
+        eer_remainder=args.eer_remainder,
+        eer_cache=args.eer_cache,
+        eer_gain_mode=args.eer_gain_mode,
     ) as movie:
         validate_arguments(args, movie.n_frames)
         output_height = round_nearest(movie.height / args.output_binning)
@@ -3295,7 +3700,10 @@ def run_single(args: argparse.Namespace) -> int:
         x_bin = movie.width / output_width
         y_bin = movie.height / output_height
         average_bin = 0.5 * (x_bin + y_bin)
-        output_pixel_size = args.pixel_size * average_bin
+        rendered_pixel_size = args.pixel_size
+        if movie.kind == "eer" and args.eer_pixel_size_mode == "physical":
+            rendered_pixel_size /= movie.eer_upsampling
+        output_pixel_size = rendered_pixel_size * average_bin
         # Preserve area-equivalent pixel size after anisotropic magnification correction.
         output_pixel_size /= math.sqrt(args.mag_distortion_major * args.mag_distortion_minor)
         termination = args.termination
@@ -3304,6 +3712,12 @@ def run_single(args: argparse.Namespace) -> int:
         sg_window = 5 if args.exposure_per_frame <= 0 else odd_at_least(round_nearest(5.0 / args.exposure_per_frame), 3)
 
         log(f"Input: {movie.n_frames} frames, {movie.width}x{movie.height}")
+        if movie.kind == "eer":
+            log(f"EER pixel size (--eer-pixel-size-mode {args.eer_pixel_size_mode}): "
+                f"physical {rendered_pixel_size * movie.eer_upsampling:g} A, "
+                f"rendered {rendered_pixel_size:g} A")
+            log(f"EER dose: {args.exposure_per_frame:g} e/A^2 per GROUPED processing frame; "
+                "frame-selection options also use grouped indices")
         log(f"Output: {output_width}x{output_height}, pixel size {output_pixel_size:.6f} A")
 
         # unbend.cpp stores coeffspline_unitless_bfactor before the optional
