@@ -28,6 +28,10 @@ For unbend_pytorch_v2, nvidia-nvimgcodec-cu12[nvtiff], and nvidia-nvjpeg2k-cu12 
 
    [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
 
+## Update 20261204
+
+Upload faster version of [ctffind4_pytorch_no_cudnn.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind4_pytorch_no_cudnn.py) and [ctffind5_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch_cuda.py) . Ctffind4-pytorch is 20% faster, and ctffind5-pytorch is 3x faster.
+
 ## Update 20261124
 
 Upload [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
