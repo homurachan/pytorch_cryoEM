@@ -28,6 +28,8 @@ For relion-pytorch, starfile, pandas, scipy are needed.
 
 Upload faster version of [ctffind4_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind4_pytorch_no_cudnn.py) and [ctffind5_pytorch](https://github.com/homurachan/pytorch_cryoEM/blob/main/ctffind5_pytorch_cuda.py) . Ctffind4-pytorch is 20% faster, and ctffind5-pytorch is 3x faster.
 
+The [unbend_pytorch_v2.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/unbend_pytorch_v2.py) now supports EER format.
+
 ## Update 20261124
 
 Upload [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
