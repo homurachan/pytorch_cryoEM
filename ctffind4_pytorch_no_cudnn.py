@@ -4,6 +4,9 @@ CTFFIND 4.1.8 for global micrograph CTF estimation.
 
 No-cuDNN variant: cuDNN is disabled before tensor operations. CUDA execution
 uses PyTorch's non-cuDNN backends; --device cuda still selects the GPU.
+The CUDA file pipeline prefetches one MRC batch into pinned memory while the
+previous batch is processed. CUDA Graphs replay native PyTorch Brent iterations
+within each spectrum batch.
 SciPy is not required; diagnostic extrema envelopes are interpolated without
 Savitzky-Golay smoothing. CTF fitting algorithms and good-fit calculations
 are retained.
@@ -54,9 +57,11 @@ import math
 import os
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional, Sequence
+from typing import Callable, Iterable, Iterator, NamedTuple, Optional, Sequence
 
 import mrcfile
 import numpy as np
@@ -898,6 +903,49 @@ def _circle_mask_inside_with_ring_average(
     return torch.where(radius_squared <= wanted_squared, ring_value, image)
 
 
+def _radial_bins_cuda(
+    pixel_extrema: torch.Tensor,
+    pixel_ctf: torch.Tensor,
+    profile_extrema: torch.Tensor,
+    profile_ctf: torch.Tensor,
+) -> torch.Tensor:
+    """Match extrema first, then signed CTF distance, then original bin index."""
+    # Construct the small lookup on the host once per profile. Regions of
+    # integer extrema counts share the same candidate bins. Include BOTH
+    # neighbors at an exact midpoint, even for nonmonotone profiles.
+    profile = profile_extrema.cpu().numpy()
+    levels = np.unique(profile)
+    groups = [np.flatnonzero(profile == level) for level in levels]
+    boundaries = []
+    candidates = [groups[0]]
+    for i in range(1, len(levels)):
+        total = int(levels[i - 1]) + int(levels[i])
+        boundaries.append((total - 1) // 2)
+        if total % 2 == 0:
+            candidates.append(np.union1d(groups[i - 1], groups[i]))
+            boundaries.append(total // 2)
+        candidates.append(groups[i])
+    width = max(map(len, candidates))
+    table = np.empty((len(candidates), width), dtype=np.int64)
+    for row, bins in enumerate(candidates):
+        table[row, :len(bins)] = bins
+        table[row, len(bins):] = bins[-1]
+    device = pixel_ctf.device
+    table_t = torch.as_tensor(table, device=device)
+    edges = torch.tensor(boundaries, dtype=torch.int64, device=device)
+    regions = torch.bucketize(pixel_extrema, edges)
+    chosen = torch.empty_like(pixel_extrema)
+    # Bound temporary memory for broad or almost-flat profiles.
+    chunk_size = max(1, (1 << 20) // width)
+    for start in range(0, chosen.numel(), chunk_size):
+        sl = slice(start, start + chunk_size)
+        bins = table_t[regions[sl]]
+        distance = (pixel_ctf[sl, None] - profile_ctf[bins]).abs()
+        nearest = distance.argmin(dim=1, keepdim=True)
+        chosen[sl] = bins.gather(1, nearest).squeeze(1)
+    return torch.where(pixel_extrema > int(profile[-1]), len(profile) - 1, chosen)
+
+
 def _astigmatism_aware_rotational_average(
     spectrum: torch.Tensor,
     fitting_pixel_size_A: float,
@@ -967,42 +1015,45 @@ def _astigmatism_aware_rotational_average(
 
     flat_extrema = extrema_image.reshape(-1)
     flat_ctf = ctf_image.reshape(-1)
-    chosen_bins = torch.full_like(flat_extrema, -1, dtype=torch.int64)
-    max_profile_extrema = int(profile_extrema[-1].item())
-    above_profile = flat_extrema > max_profile_extrema
-    chosen_bins[above_profile] = number_of_bins - 1
+    if spectrum.is_cuda:
+        chosen_bins = _radial_bins_cuda(flat_extrema, flat_ctf, profile_extrema, profile_ctf)
+    else:
+        chosen_bins = torch.full_like(flat_extrema, -1, dtype=torch.int64)
+        max_profile_extrema = int(profile_extrema[-1].item())
+        above_profile = flat_extrema > max_profile_extrema
+        chosen_bins[above_profile] = number_of_bins - 1
 
-    # The C++ routine scans all radial bins, first matching the number of
-    # preceding extrema and then choosing the closest signed CTF value. Since
-    # both extrema arrays are integer-valued, grouping by extrema is equivalent
-    # and much faster than an O(Npixels * Nbins) loop.
-    remaining_extrema = torch.unique(flat_extrema[~above_profile])
-    for extrema_value_t in remaining_extrema:
-        extrema_value = int(extrema_value_t.item())
-        pixel_indices = torch.nonzero(
-            (flat_extrema == extrema_value) & (~above_profile), as_tuple=False
-        ).flatten()
-        candidate_bins = torch.nonzero(
-            profile_extrema == extrema_value, as_tuple=False
-        ).flatten()
-        if candidate_bins.numel() == 0:
-            nearest_difference = torch.abs(profile_extrema - extrema_value)
-            candidate_bins = torch.nonzero(
-                nearest_difference == nearest_difference.min(), as_tuple=False
+        # The C++ routine scans all radial bins, first matching the number of
+        # preceding extrema and then choosing the closest signed CTF value. Since
+        # both extrema arrays are integer-valued, grouping by extrema is equivalent
+        # and much faster than an O(Npixels * Nbins) loop.
+        remaining_extrema = torch.unique(flat_extrema[~above_profile])
+        for extrema_value_t in remaining_extrema:
+            extrema_value = int(extrema_value_t.item())
+            pixel_indices = torch.nonzero(
+                (flat_extrema == extrema_value) & (~above_profile), as_tuple=False
             ).flatten()
+            candidate_bins = torch.nonzero(
+                profile_extrema == extrema_value, as_tuple=False
+            ).flatten()
+            if candidate_bins.numel() == 0:
+                nearest_difference = torch.abs(profile_extrema - extrema_value)
+                candidate_bins = torch.nonzero(
+                    nearest_difference == nearest_difference.min(), as_tuple=False
+                ).flatten()
 
-        candidate_values = profile_ctf[candidate_bins]
-        chunk_size = 65_536
-        for first in range(0, int(pixel_indices.numel()), chunk_size):
-            current_indices = pixel_indices[first : first + chunk_size]
-            differences = torch.abs(
-                flat_ctf[current_indices, None] - candidate_values[None, :]
-            )
-            nearest = torch.argmin(differences, dim=1)
-            chosen_bins[current_indices] = candidate_bins[nearest]
+            candidate_values = profile_ctf[candidate_bins]
+            chunk_size = 65_536
+            for first in range(0, int(pixel_indices.numel()), chunk_size):
+                current_indices = pixel_indices[first : first + chunk_size]
+                differences = torch.abs(
+                    flat_ctf[current_indices, None] - candidate_values[None, :]
+                )
+                nearest = torch.argmin(differences, dim=1)
+                chosen_bins[current_indices] = candidate_bins[nearest]
 
-    if bool((chosen_bins < 0).any()):
-        raise RuntimeError("Could not assign all spectrum pixels to CTF radial bins")
+        if bool((chosen_bins < 0).any()):
+            raise RuntimeError("Could not assign all spectrum pixels to CTF radial bins")
 
     sums = torch.zeros(number_of_bins, dtype=spectrum.dtype, device=spectrum.device)
     counts = torch.zeros(number_of_bins, dtype=spectrum.dtype, device=spectrum.device)
@@ -1488,13 +1539,30 @@ def _center_crop_or_pad_batch(
 def _fourier_resize_centered_real_batch(
     images: torch.Tensor,
     output_size: int,
+    *,
+    origin_at_zero: bool = False,
 ) -> torch.Tensor:
     if images.ndim != 3 or images.shape[-1] != images.shape[-2]:
         raise ValueError("Fourier resize expects [B,N,N]")
     input_size = images.shape[-1]
+    if origin_at_zero and input_size == output_size:
+        return torch.fft.fftshift(images, dim=(-2, -1))
     if input_size == output_size:
         return images.clone()
-    origin = torch.fft.ifftshift(images, dim=(-2, -1))
+    origin = images if origin_at_zero else torch.fft.ifftshift(images, dim=(-2, -1))
+    if origin_at_zero and output_size < input_size and output_size % 2 == 0:
+        # Copy just the four low-frequency corners in native FFT order.
+        # For an even crop, retain the negative Nyquist row and column.
+        fourier = torch.fft.fft2(origin)
+        half = output_size // 2
+        corners = (slice(0, half), slice(-half, None))
+        cropped = fourier.new_empty((images.shape[0], output_size, output_size))
+        for rows in corners:
+            for cols in corners:
+                cropped[:, rows, cols] = fourier[:, rows, cols]
+        resized = torch.fft.fftshift(torch.fft.ifft2(cropped).real, dim=(-2, -1))
+        resized *= (float(output_size) / float(input_size)) ** 2
+        return resized
     fourier = torch.fft.fftshift(torch.fft.fft2(origin), dim=(-2, -1))
     resized_fourier = torch.zeros(
         (images.shape[0], output_size, output_size),
@@ -1576,11 +1644,14 @@ def _ctffind_preprocess_batch(
     config: CtffindConfig,
 ) -> tuple[torch.Tensor, float]:
     images = _center_pad_to_even_square_batch(micrographs)
-    amplitudes = torch.fft.fftshift(
-        torch.fft.fft2(images).abs(), dim=(-2, -1)
-    )
-    center = amplitudes.shape[-1] // 2
-    amplitudes[:, center, center] = 0.0
+    amplitudes = torch.fft.fft2(images).abs()
+    del images
+    if amplitudes.is_cuda:
+        amplitudes[:, 0, 0] = 0.0
+    else:
+        amplitudes = torch.fft.fftshift(amplitudes, dim=(-2, -1))
+        center = amplitudes.shape[-1] // 2
+        amplitudes[:, center, center] = 0.0
 
     fitting_pixel_size_A = pixel_size_A
     if (
@@ -1594,7 +1665,7 @@ def _ctffind_preprocess_batch(
         if temporary_box_size % 2:
             temporary_box_size += 1
         resampled = _fourier_resize_centered_real_batch(
-            amplitudes, temporary_box_size
+            amplitudes, temporary_box_size, origin_at_zero=amplitudes.is_cuda
         )
         spectra = _center_crop_or_pad_batch(
             resampled, config.box_size, padding_value=0.0
@@ -1604,7 +1675,7 @@ def _ctffind_preprocess_batch(
         )
     else:
         spectra = _fourier_resize_centered_real_batch(
-            amplitudes, config.box_size
+            amplitudes, config.box_size, origin_at_zero=amplitudes.is_cuda
         )
 
     minimum_radius = (
@@ -1997,7 +2068,8 @@ def _batched_bracket_minimum(
 
     for bracket_iteration in range(1, maxiter + 1):
         if (
-            bracket_iteration % check_interval == 0
+            (bracket_iteration % check_interval == 0 or
+             (enabled.is_cuda and bracket_iteration == 1))
             and not bool(torch.any(searching).item())
         ):
             break
@@ -2038,10 +2110,11 @@ def _batched_bracket_minimum(
         # Between-case without a completed bracket: evaluate the golden extension.
         between_continue = between & ~done
         w2 = xc + gold * (xc - xb)
-        fw2 = func(torch.where(between_continue, w2, eval_w)).to(dtype)
+        if not enabled.is_cuda or bool(between_continue.any()):
+            fw2 = func(torch.where(between_continue, w2, eval_w)).to(dtype)
+            fw = torch.where(between_continue, fw2, fw)
         nfev += between_continue.to(torch.int64)
         eval_w = torch.where(between_continue, w2, eval_w)
-        fw = torch.where(between_continue, fw2, fw)
 
         # In the between-limit case, a successful interpolation is followed by
         # one more golden extension before the standard shift.
@@ -2051,14 +2124,15 @@ def _batched_bracket_minimum(
         xc_pre = torch.where(extend_limit, eval_w, xc)
         fc_pre = torch.where(extend_limit, fw, fc)
         w3 = xc_pre + gold * (xc_pre - xb_pre)
-        fw3 = func(torch.where(extend_limit, w3, eval_w)).to(dtype)
+        if not enabled.is_cuda or bool(extend_limit.any()):
+            fw3 = func(torch.where(extend_limit, w3, eval_w)).to(dtype)
+            fw = torch.where(extend_limit, fw3, fw)
         nfev += extend_limit.to(torch.int64)
         xb = xb_pre
         fb = fb_pre
         xc = xc_pre
         fc = fc_pre
         eval_w = torch.where(extend_limit, w3, eval_w)
-        fw = torch.where(extend_limit, fw3, fw)
 
         shift = searching & ~done
         xa_new = torch.where(shift, xb, xa)
@@ -2073,6 +2147,150 @@ def _batched_bracket_minimum(
     return xa, xb, xc, fa, fb, fc, nfev
 
 
+class _BrentState(NamedTuple):
+    a: torch.Tensor
+    b: torch.Tensor
+    x: torch.Tensor
+    w: torch.Tensor
+    v: torch.Tensor
+    fx: torch.Tensor
+    fw: torch.Tensor
+    fv: torch.Tensor
+    deltax: torch.Tensor
+    rat: torch.Tensor
+    nfev: torch.Tensor
+
+
+def _brent_trial(state: _BrentState, enabled: torch.Tensor, xtol: float):
+    a, b, x, w, v, fx, fw, fv, deltax, rat, _ = state
+    tol1 = xtol * torch.abs(x) + 1.0e-11
+    tol2 = 2.0 * tol1
+    xmid = 0.5 * (a + b)
+    active = enabled & (
+        torch.abs(x - xmid) >= (tol2 - 0.5 * (b - a))
+    )
+    old_deltax = deltax
+    old_rat = rat
+    golden = active & (torch.abs(old_deltax) <= tol1)
+    golden_delta = torch.where(x >= xmid, a - x, b - x)
+    golden_rat = 0.3819660 * golden_delta
+
+    tmp1 = (x - w) * (fx - fv)
+    tmp2 = (x - v) * (fx - fw)
+    p = (x - v) * tmp2 - (x - w) * tmp1
+    q = 2.0 * (tmp2 - tmp1)
+    p = torch.where(q > 0.0, -p, p)
+    qabs = torch.abs(q)
+    parabolic_possible = active & ~golden & (qabs > torch.finfo(x.dtype).tiny)
+    accept = (
+        parabolic_possible
+        & (p > qabs * (a - x))
+        & (p < qabs * (b - x))
+        & (torch.abs(p) < torch.abs(0.5 * qabs * old_deltax))
+    )
+    parabolic_rat = p / qabs.clamp_min(torch.finfo(x.dtype).tiny)
+    u_parabolic = x + parabolic_rat
+    sign_mid = torch.where(xmid - x >= 0.0, 1.0, -1.0)
+    parabolic_rat = torch.where(
+        ((u_parabolic - a) < tol2) | ((b - u_parabolic) < tol2),
+        tol1 * sign_mid,
+        parabolic_rat,
+    )
+    use_golden = active & ~accept
+    deltax = torch.where(use_golden, golden_delta, old_rat)
+    rat = torch.where(use_golden, golden_rat, parabolic_rat)
+    step = torch.where(
+        torch.abs(rat) < tol1,
+        torch.where(rat >= 0.0, tol1, -tol1),
+        rat,
+    )
+    u = torch.where(active, x + step, x)
+    return active, u, deltax, rat
+
+
+def _brent_update(state: _BrentState, active, u, deltax, rat, fu) -> _BrentState:
+    a, b, x, w, v, fx, fw, fv, _, _, nfev = state
+    worse = active & (fu > fx)
+    better = active & ~worse
+    old_x, old_fx = x, fx
+    old_w, old_fw = w, fw
+
+    a = torch.where(worse & (u < old_x), u, a)
+    b = torch.where(worse & (u >= old_x), u, b)
+    replace_w = worse & ((fu <= fw) | (w == old_x))
+    v = torch.where(replace_w, old_w, v)
+    fv = torch.where(replace_w, old_fw, fv)
+    w = torch.where(replace_w, u, w)
+    fw = torch.where(replace_w, fu, fw)
+    replace_v = (
+        worse & ~replace_w
+        & ((fu <= fv) | (v == old_x) | (v == w))
+    )
+    v = torch.where(replace_v, u, v)
+    fv = torch.where(replace_v, fu, fv)
+
+    a = torch.where(better & (u >= old_x), old_x, a)
+    b = torch.where(better & (u < old_x), old_x, b)
+    v = torch.where(better, old_w, v)
+    fv = torch.where(better, old_fw, fv)
+    w = torch.where(better, old_x, w)
+    fw = torch.where(better, old_fx, fw)
+    x = torch.where(better, u, x)
+    fx = torch.where(better, fu, fx)
+    return _BrentState(a, b, x, w, v, fx, fw, fv, deltax, rat, nfev + active.to(torch.int64))
+
+
+class _CudaBrentGraph:
+    """Replay one complete Brent iteration, including the current GPU objective."""
+
+    def __init__(self):
+        self.graph = None
+        self.bound_args = ()
+
+    def bind_bounds(self, *args):
+        # The local-bracket objective closes over these values. Keep their
+        # addresses stable while replacing their contents for each new line.
+        if not self.bound_args:
+            self.bound_args = tuple(t.clone() for t in args)
+        else:
+            for target, value in zip(self.bound_args, args):
+                target.copy_(value)
+        return self.bound_args
+
+    def start(self, state, enabled, xtol, func):
+        if self.graph is not None:
+            for target, value in zip(self.state, state):
+                target.copy_(value)
+            self.enabled.copy_(enabled)
+            return
+        self.state = _BrentState(*(t.clone() for t in state))
+        self.enabled = enabled.clone()
+        # Bracketing has already executed the same objective eagerly. Capture
+        # on a side stream without flushing the process-wide caching allocator.
+        device = enabled.device
+        with torch.cuda.device(device):
+            caller = torch.cuda.current_stream()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(caller)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(stream):
+                self.graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    active, u, deltax, rat = _brent_trial(self.state, self.enabled, xtol)
+                    fu = func(u).to(u.dtype)
+                    updated = _brent_update(self.state, active, u, deltax, rat, fu)
+                    for target, value in zip(self.state, updated):
+                        target.copy_(value)
+                    self.active = active
+                finally:
+                    self.graph.capture_end()
+            caller.wait_stream(stream)
+
+    def replay(self) -> torch.Tensor:
+        self.graph.replay()
+        return self.active
+
+
 def _batched_minimize_scalar_unbounded(
     func: Callable[[torch.Tensor], torch.Tensor],
     *,
@@ -2081,6 +2299,7 @@ def _batched_minimize_scalar_unbounded(
     maxiter: int,
     f_at_zero: Optional[torch.Tensor] = None,
     check_interval: int = 8,
+    graph: Optional[_CudaBrentGraph] = None,
 ) -> _BatchedOptimizationResult:
     """Vectorized Brent minimization after SciPy-style automatic bracketing."""
     if not bool(torch.any(enabled).item()):
@@ -2103,107 +2322,38 @@ def _batched_minimize_scalar_unbounded(
     dtype = xa.dtype
     a = torch.minimum(xa, xc)
     b = torch.maximum(xa, xc)
-    x = xb.clone()
-    w = xb.clone()
-    v = xb.clone()
-    fx = fb.clone()
-    fw = fb.clone()
-    fv = fb.clone()
-    deltax = torch.zeros_like(x)
-    rat = torch.zeros_like(x)
-    mintol = 1.0e-11
-    cg = 0.3819660
-    converged = ~enabled
+    state = _BrentState(a, b, xb, xb, xb, fb, fb, fb,
+                        torch.zeros_like(xb), torch.zeros_like(xb), nfev)
+    if graph is not None:
+        graph.start(state, enabled, xtol, func)
+        state = graph.state
     nit = 0
-
     for nit in range(1, maxiter + 1):
-        tol1 = xtol * torch.abs(x) + mintol
-        tol2 = 2.0 * tol1
-        xmid = 0.5 * (a + b)
-        active = enabled & (
-            torch.abs(x - xmid) >= (tol2 - 0.5 * (b - a))
-        )
-        converged = converged | (enabled & ~active)
-        if nit % check_interval == 0 and not bool(torch.any(active).item()):
+        if graph is None:
+            active, u, deltax, rat = _brent_trial(state, enabled, xtol)
+        else:
+            active = graph.replay()
+        if nit % check_interval == 0 and not bool(active.any()):
+            converged = torch.ones_like(enabled)
             break
-
-        old_deltax = deltax.clone()
-        old_rat = rat.clone()
-        golden = active & (torch.abs(old_deltax) <= tol1)
-        golden_delta = torch.where(x >= xmid, a - x, b - x)
-        golden_rat = cg * golden_delta
-
-        tmp1 = (x - w) * (fx - fv)
-        tmp2 = (x - v) * (fx - fw)
-        p = (x - v) * tmp2 - (x - w) * tmp1
-        q = 2.0 * (tmp2 - tmp1)
-        p = torch.where(q > 0.0, -p, p)
-        qabs = torch.abs(q)
-        parabolic_possible = active & ~golden & (qabs > torch.finfo(dtype).tiny)
-        accept = (
-            parabolic_possible
-            & (p > qabs * (a - x))
-            & (p < qabs * (b - x))
-            & (torch.abs(p) < torch.abs(0.5 * qabs * old_deltax))
-        )
-        parabolic_rat = p / qabs.clamp_min(torch.finfo(dtype).tiny)
-        u_parabolic = x + parabolic_rat
-        sign_mid = torch.where(xmid - x >= 0.0, 1.0, -1.0)
-        parabolic_rat = torch.where(
-            ((u_parabolic - a) < tol2) | ((b - u_parabolic) < tol2),
-            tol1 * sign_mid,
-            parabolic_rat,
-        )
-        use_golden = active & ~accept
-        deltax = torch.where(use_golden, golden_delta, old_rat)
-        rat = torch.where(use_golden, golden_rat, parabolic_rat)
-        step = torch.where(
-            torch.abs(rat) < tol1,
-            torch.where(rat >= 0.0, tol1, -tol1),
-            rat,
-        )
-        u = torch.where(active, x + step, x)
-        fu = func(u).to(dtype)
-        nfev += active.to(torch.int64)
-
-        worse = active & (fu > fx)
-        better = active & ~worse
-        old_x, old_fx = x.clone(), fx.clone()
-        old_w, old_fw = w.clone(), fw.clone()
-
-        a = torch.where(worse & (u < old_x), u, a)
-        b = torch.where(worse & (u >= old_x), u, b)
-        replace_w = worse & ((fu <= fw) | (w == old_x))
-        v = torch.where(replace_w, old_w, v)
-        fv = torch.where(replace_w, old_fw, fv)
-        w = torch.where(replace_w, u, w)
-        fw = torch.where(replace_w, fu, fw)
-        replace_v = (
-            worse & ~replace_w
-            & ((fu <= fv) | (v == old_x) | (v == w))
-        )
-        v = torch.where(replace_v, u, v)
-        fv = torch.where(replace_v, fu, fv)
-
-        a = torch.where(better & (u >= old_x), old_x, a)
-        b = torch.where(better & (u < old_x), old_x, b)
-        v = torch.where(better, old_w, v)
-        fv = torch.where(better, old_fw, fv)
-        w = torch.where(better, old_x, w)
-        fw = torch.where(better, old_fx, fw)
-        x = torch.where(better, u, x)
-        fx = torch.where(better, fu, fx)
+        if graph is None:
+            state = _brent_update(state, active, u, deltax, rat, func(u).to(dtype))
     else:
-        tol1 = xtol * torch.abs(x) + mintol
+        tol1 = xtol * torch.abs(state.x) + 1.0e-11
         tol2 = 2.0 * tol1
-        xmid = 0.5 * (a + b)
+        xmid = 0.5 * (state.a + state.b)
         converged = ~enabled | (
-            torch.abs(x - xmid) < (tol2 - 0.5 * (b - a))
+            torch.abs(state.x - xmid) < (tol2 - 0.5 * (state.b - state.a))
         )
 
+    x, fx, nfev = state.x, state.fx, state.nfev
     if f_at_zero is not None:
         fx = torch.where(enabled, fx, f_at_zero.to(dtype))
         x = torch.where(enabled, x, torch.zeros_like(x))
+    if graph is not None:
+        nfev = nfev.clone()
+        if f_at_zero is None:
+            fx, x = fx.clone(), x.clone()
     messages = [
         "Solution found." if bool(q) else "Maximum scalar iterations reached."
         for q in converged.detach().cpu().tolist()
@@ -2222,6 +2372,7 @@ def _batched_minimize_scalar_local_bracket(
     enabled: Optional[torch.Tensor] = None,
     check_interval: int = 8,
     initial_step: float | torch.Tensor = 1.0,
+    graph: Optional[_CudaBrentGraph] = None,
 ) -> _BatchedOptimizationResult:
     """
     Batched local line minimization centered at alpha = 0.
@@ -2280,6 +2431,20 @@ def _batched_minimize_scalar_local_bracket(
         & (upper >= 0.0)
     )
 
+    if lower.is_cuda and not bool(feasible.any()):
+        return _BatchedOptimizationResult(
+            x=zero, fun=f0, success=~feasible,
+            nfev=torch.zeros_like(feasible, dtype=torch.int64), nit=0,
+            messages=["No active or feasible local line search."] * lower.numel(),
+        )
+
+    penalty_scale = 1.0e6 * (1.0 + torch.abs(f0))
+
+    if graph is not None:
+        lower, upper, step, f0, feasible, penalty_scale = graph.bind_bounds(
+            lower, upper, step, f0, feasible, penalty_scale
+        )
+
     def normalized_objective(z: torch.Tensor) -> torch.Tensor:
         """
         z is the dimensionless Brent variable. The physical Powell step is:
@@ -2302,7 +2467,6 @@ def _batched_minimize_scalar_local_bracket(
 
         # Keep the penalty finite. Infinite values can create inf-inf during
         # parabolic interpolation.
-        penalty_scale = 1.0e6 * (1.0 + torch.abs(f0))
         boundary_distance = torch.abs(alpha - alpha_clipped)
 
         penalty = (
@@ -2326,6 +2490,7 @@ def _batched_minimize_scalar_local_bracket(
         normalized_objective,
         enabled=feasible,
         xtol=xatol,
+        graph=graph,
         maxiter=maxiter,
         f_at_zero=f0,
         check_interval=check_interval,
@@ -2401,6 +2566,7 @@ def _batched_powell(
     maxiter: int,
     line_maxiter: int,
     check_interval: int = 8,
+    graph_lines: bool = False,
     callback: Optional[Callable[[int, torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
 ) -> _BatchedOptimizationResult:
     """Independent modified-Powell optimizers evaluated as GPU batches."""
@@ -2413,6 +2579,14 @@ def _batched_powell(
     active = torch.ones(batch, dtype=torch.bool, device=x.device)
     success = torch.zeros_like(active)
     nit = 0
+
+    if graph_lines:
+        bounded_graph = _CudaBrentGraph()
+        unbounded_graph = _CudaBrentGraph()
+        line_point = torch.empty_like(x)
+        line_direction = torch.empty_like(x)
+    else:
+        bounded_graph = unbounded_graph = None
 
     def line_search(
         current_x: torch.Tensor,
@@ -2437,8 +2611,15 @@ def _batched_powell(
         unsupported_one_sided = enabled & feasible & ~(finite | unbounded)
         feasible = feasible & ~unsupported_one_sided
 
+        if graph_lines:
+            line_point.copy_(current_x)
+            line_direction.copy_(direction)
+            point, vector = line_point, line_direction
+        else:
+            point, vector = current_x, direction
+
         def alpha_objective(alpha: torch.Tensor) -> torch.Tensor:
-            return objective(current_x + alpha[:, None] * direction)
+            return objective(point + alpha[:, None] * vector)
 
     #    bounded_result = _batched_minimize_scalar_bounded(
     #        alpha_objective,
@@ -2460,11 +2641,13 @@ def _batched_powell(
             enabled=finite,
             check_interval=check_interval,
             initial_step=1.0,
+            graph=bounded_graph,
         )
         unbounded_result = _batched_minimize_scalar_unbounded(
             alpha_objective,
             enabled=unbounded,
             xtol=xtol * 100.0,
+            graph=unbounded_graph,
             maxiter=line_maxiter,
             f_at_zero=current_f,
             check_interval=check_interval,
@@ -2577,6 +2760,17 @@ def _batched_powell(
         nit=nit,
         messages=messages,
     )
+
+
+def _stage_cuda_inputs(micrographs: Sequence[np.ndarray], dtype: torch.dtype) -> torch.Tensor:
+    shape = np.asarray(micrographs[0]).shape
+    if len(shape) != 2 or any(np.shape(image) != shape for image in micrographs):
+        raise ValueError("All micrographs in a preprocessing batch must share one shape")
+    staging = torch.empty((len(micrographs), *shape), dtype=dtype, device="cpu", pin_memory=True)
+    host = staging.numpy()
+    for i, image in enumerate(micrographs):
+        host[i] = image
+    return staging
 
 
 class TorchCtffindPowell:
@@ -2820,6 +3014,7 @@ class TorchCtffindPowell:
             xtol=cfg.powell_xtol,
             ftol=cfg.powell_ftol,
             maxiter=cfg.powell_maxiter_2d,
+            graph_lines=(self.device.type == "cuda" and torch.version.cuda is not None),
             line_maxiter=cfg.powell_line_maxiter,
             check_interval=cfg.optimizer_check_interval,
         )
@@ -2832,6 +3027,20 @@ class TorchCtffindPowell:
         angle = torch.remainder(angle + 0.5 * PI, PI) - 0.5 * PI
         score = self._score_2d_batch(fit_data, d1, d2, angle)
         return d1, d2, angle, score, opt
+
+    def _preprocess_staged_batch(
+        self, staging: torch.Tensor, pixel_size_A: float
+    ) -> tuple[torch.Tensor, float]:
+        with torch.inference_mode():
+            images = staging.to(self.device, non_blocking=True)
+            low, high = torch.aminmax(images.flatten(1), dim=1)
+            finite = torch.isfinite(low) & torch.isfinite(high)
+            valid = finite & (low != high)
+            if not bool(valid.all()):
+                index = int((~valid).nonzero()[0, 0])
+                reason = "is constant" if bool(finite[index]) else "contains NaN or infinity"
+                raise ValueError(f"Micrograph {index} {reason}")
+            return _ctffind_preprocess_batch(images, pixel_size_A, self.config)
 
     def preprocess_batch(
         self,
@@ -2846,6 +3055,9 @@ class TorchCtffindPowell:
                 dtype=self.dtype,
                 device=self.device,
             ), float(pixel_size_A)
+        if self.device.type == "cuda":
+            staging = _stage_cuda_inputs(micrographs, self.dtype)
+            return self._preprocess_staged_batch(staging, pixel_size_A)
         shape = np.asarray(micrographs[0]).shape
         arrays: list[np.ndarray] = []
         for idx, image in enumerate(micrographs):
@@ -3376,6 +3588,7 @@ def _iter_micrograph_records(
     star_inputs: Optional[dict[str, _StarMicrographInput]] = None,
 ) -> Iterator[_MicrographRecord]:
     used_ctf_paths: dict[Path, str] = {}
+    stage_from_mmap = _resolve_device(config.device).type == "cuda"
     for path in paths:
         input_config = star_inputs[path].config if star_inputs else config
         with mrcfile.mmap(path, mode="r", permissive=True) as mrc:
@@ -3416,7 +3629,9 @@ def _iter_micrograph_records(
                     source_file=str(Path(path).resolve()),
                     image_index_1based=image_index,
                     image_count=image_count,
-                    array=np.array(image, dtype=np.float32, copy=True, order="C"),
+                    # The array retains its mmap owner until this batch is staged.
+                    array=(np.asarray(image) if stage_from_mmap
+                           else np.array(image, dtype=np.float32, copy=True, order="C")),
                     pixel_size_A=float(pixel_size),
                     micrograph_name=micrograph_name,
                     ctf_path=ctf_path,
@@ -3441,6 +3656,45 @@ def _iter_compatible_batches(
         batch.append(record)
     if batch:
         yield batch
+
+
+def _prefetch_mrc_batches(
+    batches: Iterator[list[_MicrographRecord]],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Iterator[tuple[list[_MicrographRecord], Optional[torch.Tensor]]]:
+    if device.type == "cuda":
+        # CUDA's current device is thread-local. Resolve it on the caller.
+        device_index = torch.cuda.current_device() if device.index is None else device.index
+
+        def prepare_next():
+            batch = next(batches, None)
+            if batch is None:
+                return None
+            try:
+                with torch.cuda.device(device_index):
+                    staging = _stage_cuda_inputs([r.array for r in batch], dtype)
+            except Exception:
+                # Retry in the ordinary preprocessing/error-handling path. In
+                # particular, a second pinned batch may not fit in host memory.
+                staging = None
+            return batch, staging
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctffind-prefetch") as worker:
+            future = worker.submit(prepare_next)
+            while True:
+                prepared = future.result()
+                if prepared is None:
+                    return
+                if prepared[1] is None:
+                    yield prepared
+                    break
+                future = worker.submit(prepare_next)
+                yield prepared
+                del prepared
+
+    for batch in batches:
+        yield batch, None
 
 
 def _write_diagnostic_ctf(
@@ -3744,8 +3998,8 @@ def fit_mrc_files(
         while pending_count >= config.fit_batch_size:
             fit_pending(config.fit_batch_size)
 
-    records = _iter_micrograph_records(paths, config, ctf_dir, star_inputs)
-    for raw_batch in _iter_compatible_batches(records, config.preprocess_batch_size):
+    def process_raw_batch(raw_batch: list[_MicrographRecord], staging: Optional[torch.Tensor]) -> None:
+        nonlocal active_config, estimator, preprocessed
         batch_config = raw_batch[0].config or config
         if batch_config != active_config:
             # Complete all pending spectra with the previous optics first.
@@ -3761,10 +4015,14 @@ def fit_mrc_files(
             f"pixel={raw_batch[0].pixel_size_A:.6g} A"
         )
         try:
-            spectra, fitting_pixel = estimator.preprocess_batch(
-                [r.array for r in raw_batch],
-                pixel_size_A=raw_batch[0].pixel_size_A,
-            )
+            if staging is None:
+                spectra, fitting_pixel = estimator.preprocess_batch(
+                    [r.array for r in raw_batch], pixel_size_A=raw_batch[0].pixel_size_A
+                )
+            else:
+                spectra, fitting_pixel = estimator._preprocess_staged_batch(
+                    staging, raw_batch[0].pixel_size_A
+                )
             enqueue_preprocessed(raw_batch, spectra, fitting_pixel)
             preprocessed += len(raw_batch)
         except Exception as exc:
@@ -3786,6 +4044,14 @@ def fit_mrc_files(
                     print(f"ERROR: {record.source_file}: {single_exc}", file=sys.stderr)
                 finally:
                     preprocessed += 1
+
+    records = _iter_micrograph_records(paths, config, ctf_dir, star_inputs)
+    batches = _iter_compatible_batches(records, config.preprocess_batch_size)
+    prepared = _prefetch_mrc_batches(batches, estimator.device, estimator.dtype)
+    with closing(records), closing(batches), closing(prepared):
+        for raw_batch, staging in prepared:
+            process_raw_batch(raw_batch, staging)
+            del staging
 
     flush_all_pending()
     print(f"Wrote {len(results)} rows to {_relion_path(output_path)}")
