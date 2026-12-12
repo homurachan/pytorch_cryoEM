@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CTFFIND5-PyTorch 0.5.5: a wxWidgets-free PyTorch implementation of the
+CTFFIND5-PyTorch 0.5.5+cuda.2: a wxWidgets-free PyTorch implementation of the
 CTFFIND4/CTFFIND5 fitting pipeline for independent 2-D MRC micrographs.
 
 Implemented
@@ -22,7 +22,8 @@ Implemented
   thickness/defocus search and local 2-D CTF/thickness refinement
 * Built-in spawn-based multi-device scheduler:
   - one persistent process per CUDA device
-  - one complete micrograph per worker at a time (never split across GPUs)
+  - one batch per worker, with complete micrographs kept on one device
+  - one requested device runs the regular single-process batched pipeline
   - dynamic queue scheduling for mixed tilt/untilt runtimes
   - deterministic parent-side STAR/TSV/avrot merging
 
@@ -35,7 +36,7 @@ Dependencies
 
 Example
 -------
-    python ctffind5_pytorch.py "MotionCorr/job003/*.mrc" \
+    python ctffind5_pytorch_cuda.py "MotionCorr/job003/*.mrc" \
         --pixel-size 1.06 --voltage 300 --cs 2.7 \
         --amplitude-contrast 0.07 --box-size 512 \
         --min-resolution 30 --max-resolution 5 \
@@ -43,8 +44,8 @@ Example
         --defocus-step 500 --fit-tilt --estimate-thickness \
         --output micrographs_ctf.star --ctf-dir CtfFind/job005
 
-Multi-GPU example (one micrograph per GPU worker):
-    python ctffind5_pytorch.py "MotionCorr/job003/*.mrc" \
+Multi-GPU example (one persistent worker per GPU):
+    python ctffind5_pytorch_cuda.py "MotionCorr/job003/*.mrc" \
         --gpu-ids 0-3 --pixel-size 1.06 --fit-tilt --estimate-thickness \
         --output micrographs_ctf.star --ctf-dir CtfFind/job005
 """
@@ -62,7 +63,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import datetime as _datetime
 import glob
@@ -75,6 +76,7 @@ import queue
 import struct
 import sys
 import time
+import threading
 import traceback
 import warnings
 import zlib
@@ -89,7 +91,7 @@ import torch.nn.functional as F
 
 
 PI = math.pi
-VERSION = "0.5.5"
+VERSION = "0.5.5+cuda.2"
 
 
 def _add_timing(target: dict[str, float], name: str, seconds: float) -> None:
@@ -927,7 +929,8 @@ def _compute_spectrum_mean_sigma(
     # EmpiricalDistribution::GetSampleVariance is most closely represented by
     # the unbiased sample variance.
     sigma = values.std(unbiased=True)
-    if not torch.isfinite(sigma) or float(sigma) <= 0.0:
+    sigma_value = float(sigma)
+    if not math.isfinite(sigma_value) or sigma_value <= 0.0:
         raise RuntimeError("Amplitude spectrum has zero or invalid variance")
     return mean, sigma
 
@@ -1164,8 +1167,12 @@ def _radial_bins_cuda(
     # integer extrema counts share the same candidate bins. Include BOTH
     # neighbors at an exact midpoint, even for nonmonotone profiles.
     profile = profile_extrema.cpu().numpy()
-    levels = np.unique(profile)
-    groups = [np.flatnonzero(profile == level) for level in levels]
+    # Stable ordering keeps the smallest bin first when several bins tie.
+    order = np.argsort(profile, kind="stable")
+    ordered = profile[order]
+    splits = np.flatnonzero(ordered[1:] != ordered[:-1]) + 1
+    groups = np.split(order, splits)
+    levels = ordered[np.r_[0, splits]]
     boundaries = []
     candidates = [groups[0]]
     for i in range(1, len(levels)):
@@ -1340,7 +1347,9 @@ def _windowed_frc(average, fit, half_widths, first_fit_bin):
     for width in np.unique(lengths[first_fit_bin:]):
         rows = np.flatnonzero((lengths == width) & (centers >= first_fit_bin))
         # Bound temporary memory even for very large user-specified boxes.
-        for group in np.array_split(rows, max(1, (rows.size * int(width) + 262143) // 262144)):
+        sections = (rows.size * int(width) + 262143) // 262144
+        groups = (rows,) if sections <= 1 else np.array_split(rows, sections)
+        for group in groups:
             indices = starts[group, None] + np.arange(width)
             a, b = average[indices], fit[indices]
             a -= a.sum(axis=1, keepdims=True) / nominal[group, None]
@@ -1507,15 +1516,17 @@ def _rescale_spectrum_for_diagnostic(
             at_maximum = maximum_at_previous
 
         if at_minimum and bin_counter > previous_minimum:
-            indices = np.arange(previous_minimum + 1, bin_counter + 1)
-            background[indices] = (
-                average[previous_minimum]
-                * (bin_counter - indices)
-                / float(bin_counter - previous_minimum)
-                + average[bin_counter]
-                * (indices - previous_minimum)
-                / float(bin_counter - previous_minimum)
-            )
+            # With eight points the smoothed envelope replaces this fallback.
+            if len(minima_x) < 7:
+                indices = np.arange(previous_minimum + 1, bin_counter + 1)
+                background[indices] = (
+                    average[previous_minimum]
+                    * (bin_counter - indices)
+                    / float(bin_counter - previous_minimum)
+                    + average[bin_counter]
+                    * (indices - previous_minimum)
+                    / float(bin_counter - previous_minimum)
+                )
             previous_minimum = bin_counter
             minima_x.append(float(spatial_frequency_Ainv[bin_counter]))
             minima_y.append(float(average[bin_counter]))
@@ -1523,15 +1534,17 @@ def _rescale_spectrum_for_diagnostic(
         if at_maximum and bin_counter > previous_maximum:
             if (not maximum_at_previous) and average_fit[bin_counter] > 0.7:
                 current_maximum_number += 1
-            indices = np.arange(previous_maximum + 1, bin_counter + 1)
-            peak[indices] = (
-                average[previous_maximum]
-                * (bin_counter - indices)
-                / float(bin_counter - previous_maximum)
-                + average[bin_counter]
-                * (indices - previous_maximum)
-                / float(bin_counter - previous_maximum)
-            )
+            # With eight points the smoothed envelope replaces this fallback.
+            if len(maxima_x) < 7:
+                indices = np.arange(previous_maximum + 1, bin_counter + 1)
+                peak[indices] = (
+                    average[previous_maximum]
+                    * (bin_counter - indices)
+                    / float(bin_counter - previous_maximum)
+                    + average[bin_counter]
+                    * (indices - previous_maximum)
+                    / float(bin_counter - previous_maximum)
+                )
             if current_maximum_number == 2:
                 normalization_bin = bin_counter
             previous_maximum = bin_counter
@@ -1557,10 +1570,7 @@ def _rescale_spectrum_for_diagnostic(
     background_t = torch.as_tensor(
         background, dtype=spectrum.dtype, device=spectrum.device
     )
-    lookup_bins = torch.minimum(
-        chosen_bins,
-        torch.tensor(last_bin_to_rescale, device=chosen_bins.device),
-    )
+    lookup_bins = chosen_bins.clamp_max(last_bin_to_rescale)
     return spectrum - background_t[lookup_bins]
 
 
@@ -1820,40 +1830,39 @@ def _renormalize_1d_spectrum_for_frc(
     extrema = np.asarray(number_of_extrema_profile)
     n = result.size
     previous = 0
-    current = 0
-    for bin_counter in range(1, n):
-        delta = extrema[bin_counter] - extrema[bin_counter - 1]
-        if 0.9 <= delta <= 1.9:
-            current = bin_counter - 1
-            if previous > 0 and current > previous + 1:
-                zero_bin = previous + (current - previous) // 2
-                for i in range(max(previous, 1), min(current, n - 1)):
-                    if fit[i] < fit[i - 1] and fit[i] < fit[i + 1]:
-                        zero_bin = i
-                if extrema[bin_counter] < 7:
-                    first = result[previous:zero_bin + 1]
-                    if first.size > 1:
-                        ranks = _rank_sort(first)
-                        result[previous:zero_bin + 1] = np.sin(
-                            ranks.astype(np.float64) / float(first.size - 1) * PI * 0.5
-                        )
-                    second = result[zero_bin + 1:current]
-                    if second.size:
-                        ranks = _rank_sort(second)
-                        result[zero_bin + 1:current] = np.sin(
-                            (ranks.astype(np.float64) + 1.0)
-                            / float(second.size + 1) * PI * 0.5
-                        )
-                else:
-                    segment = result[previous:current]
-                    if segment.size:
-                        lo = float(np.min(segment))
-                        hi = float(np.max(segment))
-                        result[previous:current] = (
-                            (segment - lo) / (hi - lo)
-                            if hi - lo > 1.0e-4 else segment - lo
-                        )
-            previous = current
+    # Only adjacent transitions by one extremum start a new segment.
+    delta = np.diff(extrema)
+    for bin_counter in (np.flatnonzero((delta >= 0.9) & (delta <= 1.9)) + 1).tolist():
+        current = bin_counter - 1
+        if previous > 0 and current > previous + 1:
+            zero_bin = previous + (current - previous) // 2
+            for i in range(max(previous, 1), min(current, n - 1)):
+                if fit[i] < fit[i - 1] and fit[i] < fit[i + 1]:
+                    zero_bin = i
+            if extrema[bin_counter] < 7:
+                first = result[previous:zero_bin + 1]
+                if first.size > 1:
+                    ranks = _rank_sort(first)
+                    result[previous:zero_bin + 1] = np.sin(
+                        ranks.astype(np.float64) / float(first.size - 1) * PI * 0.5
+                    )
+                second = result[zero_bin + 1:current]
+                if second.size:
+                    ranks = _rank_sort(second)
+                    result[zero_bin + 1:current] = np.sin(
+                        (ranks.astype(np.float64) + 1.0)
+                        / float(second.size + 1) * PI * 0.5
+                    )
+            else:
+                segment = result[previous:current]
+                if segment.size:
+                    lo = float(np.min(segment))
+                    hi = float(np.max(segment))
+                    result[previous:current] = (
+                        (segment - lo) / (hi - lo)
+                        if hi - lo > 1.0e-4 else segment - lo
+                    )
+        previous = current
     return result
 
 
@@ -1876,16 +1885,15 @@ def _compute_frc_ctffind5(
     minimum = max(1, n // 40)
     half = np.full(n, minimum, dtype=np.int64)
     previous = 0
-    for counter in range(1, n):
-        if extrema[counter] != extrema[counter - 1]:
-            width = max(
-                minimum,
-                int((1.0 + 0.1 * float(extrema[counter]))
-                    * float(counter - previous + 1)),
-            )
-            width = min(width, max(1, n // 2 - 1))
-            half[previous:counter] = width
-            previous = counter
+    for counter in (np.flatnonzero(extrema[1:] != extrema[:-1]) + 1).tolist():
+        width = max(
+            minimum,
+            int((1.0 + 0.1 * float(extrema[counter]))
+                * float(counter - previous + 1)),
+        )
+        width = min(width, max(1, n // 2 - 1))
+        half[previous:counter] = width
+        previous = counter
     half[0] = half[1]
     fill_width = half[max(0, previous - 1)]
     half[previous:] = fill_width
@@ -1986,14 +1994,9 @@ def _compute_epa_statistics(
         theoretical = 0.5 * (1.0 - modulation * np.cos(2.0 * phase))
         # CTFFIND5 rebuilds extrema from maxima of the thickness profile.
         extrema = np.zeros(number_of_bins, dtype=np.int64)
-        count = 0
-        previous_slope = 0
-        for i in range(1, number_of_bins):
-            slope = 1 if theoretical[i] > theoretical[i - 1] else -1
-            if slope - previous_slope == -2:
-                count += 1
-            extrema[i] = count
-            previous_slope = slope
+        # A new maximum is counted at the first non-rising bin after a rise.
+        rising = theoretical[1:] > theoretical[:-1]
+        np.cumsum(rising[:-1] & ~rising[1:], dtype=np.int64, out=extrema[2:])
 
     renormalized = _renormalize_1d_spectrum_for_frc(
         observed, theoretical, extrema
@@ -2052,10 +2055,9 @@ def _compute_good_fit_statistics(
     subtraction, contrast clipping, and theoretical-quadrant overlay.  Thus
     ``--no-diagnostic-output`` no longer pays the cost of rendering a map.
     """
-    spectrum = filtered_spectrum.clone()
-    size = int(spectrum.shape[0])
+    size = int(filtered_spectrum.shape[0])
     center = size // 2
-    spectrum = spectrum - _edge_mean_2d(spectrum)
+    spectrum = filtered_spectrum - _edge_mean_2d(filtered_spectrum)
 
     zero_1_sq = _squared_frequency_of_zero_Ainv2(
         1, 0.0, defocus1_A, defocus2_A, astigmatism_angle_rad,
@@ -2080,7 +2082,6 @@ def _compute_good_fit_statistics(
         spectrum, minimum_radius, maximum_radius, cross_half_width=2
     )
     spectrum = _circle_mask_inside_with_ring_average(spectrum, 5.0)
-    spectrum = spectrum.clone()
     spectrum[center, :] = torch.minimum(spectrum[center, :], average)
     spectrum[:, center] = torch.minimum(spectrum[:, center], average)
     spectrum = torch.clamp(
@@ -2170,7 +2171,7 @@ def _render_diagnostic_map(
     if statistics.chosen_bins is None or statistics.prepared_spectrum.numel() == 0:
         raise ValueError("Diagnostic support was not retained for this fit")
 
-    spectrum = statistics.prepared_spectrum.clone()
+    spectrum = statistics.prepared_spectrum
     size = int(spectrum.shape[0])
     center = size // 2
     spectrum = _rescale_spectrum_for_diagnostic(
@@ -2965,8 +2966,7 @@ def _batched_bracket_minimum(
 
     for bracket_iteration in range(1, maxiter + 1):
         if (
-            (bracket_iteration % check_interval == 0 or
-             (enabled.is_cuda and bracket_iteration == 1))
+            (enabled.is_cuda or bracket_iteration % check_interval == 0)
             and not bool(torch.any(searching).item())
         ):
             break
@@ -3137,10 +3137,46 @@ def _brent_update(state: _BrentState, active, u, deltax, rat, fu) -> _BrentState
     return _BrentState(a, b, x, w, v, fx, fw, fv, deltax, rat, nfev + active.to(torch.int64))
 
 
+@contextmanager
+def _capture_sequential_graph(graph, device, pools, role):
+    """Reuse capture storage for successive fits, never for interleaved replays.
+
+    Only a completed fit is replaced. Keep a pool owner alive until the new
+    capture has acquired its pool. Each optimizer role, thread and caller
+    stream gets separate storage. CUDA graphs themselves are always rebuilt
+    with the current image's parameters and are only replayed by their owner.
+    """
+    with torch.cuda.device(device):
+        caller = torch.cuda.current_stream()
+        key = (threading.get_ident(), caller, role)
+        previous = pools.get(key) if pools is not None else None
+        if previous is None:
+            stream = torch.cuda.Stream()
+            pool = None
+        else:
+            stream, owner = previous
+            pool = owner.pool()
+        stream.wait_stream(caller)
+        with torch.cuda.stream(stream):
+            # CUDA RNG state can outlive inference-mode fits. Allocate that state
+            # as ordinary tensors so later captures outside inference_mode can reuse it.
+            with torch.inference_mode(False):
+                graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+            try:
+                yield
+            finally:
+                graph.capture_end()
+        caller.wait_stream(stream)
+        if pools is not None:
+            pools[key] = (stream, graph)
+
+
 class _CudaBrentGraph:
     """Replay one complete Brent iteration, including the current GPU objective."""
 
-    def __init__(self):
+    def __init__(self, pools=None, role=""):
+        self.pools = pools
+        self.role = role
         self.graph = None
         self.bound_args = ()
 
@@ -3166,22 +3202,14 @@ class _CudaBrentGraph:
         # on a side stream without flushing the process-wide caching allocator.
         device = enabled.device
         with torch.cuda.device(device):
-            caller = torch.cuda.current_stream()
-            stream = torch.cuda.Stream()
-            stream.wait_stream(caller)
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.stream(stream):
-                self.graph.capture_begin(capture_error_mode="thread_local")
-                try:
-                    active, u, deltax, rat = _brent_trial(self.state, self.enabled, xtol)
-                    fu = func(u).to(u.dtype)
-                    updated = _brent_update(self.state, active, u, deltax, rat, fu)
-                    for target, value in zip(self.state, updated):
-                        target.copy_(value)
-                    self.active = active
-                finally:
-                    self.graph.capture_end()
-            caller.wait_stream(stream)
+            with _capture_sequential_graph(self.graph, device, self.pools, self.role):
+                active, u, deltax, rat = _brent_trial(self.state, self.enabled, xtol)
+                fu = func(u).to(u.dtype)
+                updated = _brent_update(self.state, active, u, deltax, rat, fu)
+                for target, value in zip(self.state, updated):
+                    target.copy_(value)
+                self.active = active
 
     def replay(self) -> torch.Tensor:
         self.graph.replay()
@@ -3197,9 +3225,11 @@ def _batched_minimize_scalar_unbounded(
     f_at_zero: Optional[torch.Tensor] = None,
     check_interval: int = 8,
     graph: Optional[_CudaBrentGraph] = None,
+    return_messages: bool = True,
+    known_active: bool = False,
 ) -> _BatchedOptimizationResult:
     """Vectorized Brent minimization after SciPy-style automatic bracketing."""
-    if not bool(torch.any(enabled).item()):
+    if not known_active and not bool(torch.any(enabled).item()):
         base_fun = (
             f_at_zero.to(torch.float64) if f_at_zero is not None
             else torch.zeros(enabled.shape, dtype=torch.float64, device=enabled.device)
@@ -3254,7 +3284,7 @@ def _batched_minimize_scalar_unbounded(
     messages = [
         "Solution found." if bool(q) else "Maximum scalar iterations reached."
         for q in converged.detach().cpu().tolist()
-    ]
+    ] if return_messages else []
     return _BatchedOptimizationResult(
         x=x, fun=fx, success=converged, nfev=nfev, nit=nit, messages=messages
     )
@@ -3270,6 +3300,7 @@ def _batched_minimize_scalar_local_bracket(
     check_interval: int = 8,
     initial_step: float | torch.Tensor = 1.0,
     graph: Optional[_CudaBrentGraph] = None,
+    return_messages: bool = True,
 ) -> _BatchedOptimizationResult:
     """
     Batched local line minimization centered at alpha = 0.
@@ -3388,6 +3419,8 @@ def _batched_minimize_scalar_local_bracket(
         enabled=feasible,
         xtol=xatol,
         graph=graph,
+        return_messages=return_messages,
+        known_active=lower.is_cuda,  # checked feasible.any() above
         maxiter=maxiter,
         f_at_zero=f0,
         check_interval=check_interval,
@@ -3409,14 +3442,11 @@ def _batched_minimize_scalar_local_bracket(
     final_nfev = raw.nfev + feasible.to(torch.int64)
 
     messages = []
-    raw_messages = raw.messages
-    feasible_cpu = feasible.detach().cpu().tolist()
-
-    for i, is_feasible in enumerate(feasible_cpu):
-        if is_feasible:
-            messages.append(raw_messages[i])
-        else:
-            messages.append("No active or feasible local line search.")
+    if return_messages:
+        messages = [
+            raw.messages[i] if ok else "No active or feasible local line search."
+            for i, ok in enumerate(feasible.detach().cpu().tolist())
+        ]
 
     return _BatchedOptimizationResult(
         x=alpha,
@@ -3466,6 +3496,7 @@ def _batched_powell(
     line_maxiter: int,
     check_interval: int = 8,
     graph_lines: bool = False,
+    graph_pools: Optional[dict] = None,
     callback: Optional[Callable[[int, torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
 ) -> _BatchedOptimizationResult:
     """Independent modified-Powell optimizers evaluated as GPU batches."""
@@ -3480,8 +3511,8 @@ def _batched_powell(
     nit = 0
 
     if graph_lines:
-        bounded_graph = _CudaBrentGraph()
-        unbounded_graph = _CudaBrentGraph()
+        bounded_graph = _CudaBrentGraph(graph_pools, "bounded")
+        unbounded_graph = _CudaBrentGraph(graph_pools, "unbounded")
         line_point = torch.empty_like(x)
         line_direction = torch.empty_like(x)
     else:
@@ -3520,16 +3551,6 @@ def _batched_powell(
         def alpha_objective(alpha: torch.Tensor) -> torch.Tensor:
             return objective(point + alpha[:, None] * vector)
 
-    #    bounded_result = _batched_minimize_scalar_bounded(
-    #        alpha_objective,
-    #        alpha_lo,
-    #        alpha_hi,
-    #        xatol=xtol,
-    #        maxiter=line_maxiter,
-    #        f_at_zero=current_f,
-    #        enabled=finite,
-    #        check_interval=check_interval,
-    #    )
         bounded_result = _batched_minimize_scalar_local_bracket(
             alpha_objective,
             alpha_lo,
@@ -3541,12 +3562,14 @@ def _batched_powell(
             check_interval=check_interval,
             initial_step=1.0,
             graph=bounded_graph,
+            return_messages=False,
         )
         unbounded_result = _batched_minimize_scalar_unbounded(
             alpha_objective,
             enabled=unbounded,
             xtol=xtol * 100.0,
             graph=unbounded_graph,
+            return_messages=False,
             maxiter=line_maxiter,
             f_at_zero=current_f,
             check_interval=check_interval,
@@ -3574,10 +3597,7 @@ def _batched_powell(
 
     outer_check_interval = max(2, min(check_interval, 4))
     for nit in range(1, maxiter + 1):
-        if (
-            nit % outer_check_interval == 0
-            and not bool(torch.any(active).item())
-        ):
+        if not graph_lines and nit % outer_check_interval == 0 and not bool(active.any()):
             break
         x_start = x.clone()
         f_start = f.clone()
@@ -3606,8 +3626,8 @@ def _batched_powell(
         success |= converged
         active &= ~converged
         if (
-            nit % outer_check_interval == 0
-            and not bool(torch.any(active).item())
+            (graph_lines or nit % outer_check_interval == 0)
+            and not bool(active.any())
         ):
             break
 
@@ -3627,7 +3647,8 @@ def _batched_powell(
         temp = fx - f - biggest_decrease
         t = t * temp.square() - biggest_decrease * (fx - f_extrap).square()
         replace_rows = condition1 & (t < 0.0)
-        x_before_extra = x.clone()
+        if graph_lines and not bool(replace_rows.any()):
+            continue
         x, f, extra_step, line_nfev, _ = line_search(
             x, f, displacement, replace_rows
         )
@@ -4989,6 +5010,76 @@ def _v04_annulus_flatten(
     values = spectrum[mask]
     return values.contiguous(), f2[mask].contiguous(), azimuth[mask].contiguous()
 
+class _V04SimplexGraph:
+    """Replay just the single-point score of one simplex on one micrograph.
+
+    The Python simplex retains its original ordering, stopping and penalty rules.
+    The initial full-simplex evaluation warms up the same kernels eagerly. The
+    rough and local fits each own a separate graph. Their observation tensors
+    stay alive in the enclosing frontend for the lifetime of the graph.
+    """
+
+    def __init__(self, pools=None, role=""):
+        self.pools = pools
+        self.role = role
+        self.graph = None
+        self.disabled = False
+
+    def _capture(self, observed, score_chunk):
+        device = observed.device
+        with torch.cuda.device(device):
+            self.host_input = torch.empty(
+                (1, 3), dtype=observed.dtype, device="cpu", pin_memory=True
+            )
+            self.host_output = torch.empty(
+                (1,), dtype=torch.float64, device="cpu", pin_memory=True
+            )
+            self.input_view = self.host_input.numpy()
+            self.output_view = self.host_output.numpy()
+            graph = torch.cuda.CUDAGraph()
+            with _capture_sequential_graph(graph, device, self.pools, self.role):
+                chunk = self.host_input.to(device=device, non_blocking=True)
+                score = score_chunk(chunk)
+                self.host_output.copy_(score.to(torch.float64), non_blocking=True)
+            self.graph = graph
+
+    def score(self, candidate, observed, score_chunk):
+        if self.graph is None:
+            try:
+                self._capture(observed, score_chunk)
+            except RuntimeError as exc:
+                self.disabled = True
+                warnings.warn(f"CTFTilt CUDA graph unavailable, using eager scoring: {exc}")
+                return None
+        self.input_view[:] = candidate
+        self.graph.replay()
+        # The CPU optimizer needs this value before deciding on its next point.
+        torch.cuda.current_stream(observed.device).synchronize()
+        return self.output_view.copy()
+
+
+def _v04_score_chunks(
+    candidates: np.ndarray,
+    observed: torch.Tensor,
+    batch_size: int,
+    score_chunk: Callable[[torch.Tensor], torch.Tensor],
+    graph: _V04SimplexGraph | None,
+) -> np.ndarray:
+    candidates_np = np.asarray(candidates, dtype=np.float32)
+    if (
+        graph is not None and not graph.disabled
+        and observed.is_cuda and candidates_np.shape == (1, 3)
+    ):
+        score = graph.score(candidates_np, observed, score_chunk)
+        if score is not None:
+            return score
+    # The parameter table is small. Transfer it once so that scoring each
+    # chunk of the much larger tile grid needs no CPU/GPU synchronization.
+    params = torch.as_tensor(candidates_np, dtype=observed.dtype, device=observed.device)
+    output = [score_chunk(chunk) for chunk in params.split(batch_size)]
+    return torch.cat(output).detach().cpu().numpy().astype(np.float64, copy=False)
+
+
 def _v04_ctf_candidate_scores(
     observed: torch.Tensor,
     frequency_squared: torch.Tensor,
@@ -4998,14 +5089,12 @@ def _v04_ctf_candidate_scores(
     wavelength_A: float,
     theoretical_power: float,
     batch_size: int,
+    graph: _V04SimplexGraph | None = None,
 ) -> np.ndarray:
     spherical_aberration_A = config.spherical_aberration_mm * 1.0e7
     amp_phase = _v04_amplitude_contrast_phase_rad(config.amplitude_contrast)
-    candidates_np = np.asarray(candidates, dtype=np.float32)
-    output: list[torch.Tensor] = []
-    for start in range(0, candidates_np.shape[0], batch_size):
-        batch_np = candidates_np[start:start + batch_size]
-        batch = torch.as_tensor(batch_np, dtype=observed.dtype, device=observed.device)
+
+    def score_chunk(batch: torch.Tensor) -> torch.Tensor:
         d1 = batch[:, 0, None]
         d2 = batch[:, 1, None]
         angle = torch.deg2rad(batch[:, 2, None])
@@ -5023,12 +5112,10 @@ def _v04_ctf_candidate_scores(
         theory = torch.sin(phase).abs()
         if theoretical_power != 1.0:
             theory = theory.pow(theoretical_power)
-        output.append(_v04_pearson_batch(theory, observed))
-    # Avoid one GPU synchronization per candidate chunk.
-    return (
-        torch.cat(output).detach().cpu().numpy()
-        .astype(np.float64, copy=False)
-    )
+        return _v04_pearson_batch(theory, observed)
+
+    return _v04_score_chunks(candidates, observed, batch_size, score_chunk, graph)
+
 
 def _v04_ctftilt_power_spectra(
     image: torch.Tensor,
@@ -5274,6 +5361,7 @@ def _v04_tilt_global_score_candidates(
     candidates: np.ndarray,
     config: _V04TiltConfig,
     wavelength_A: float,
+    graph: _V04SimplexGraph | None = None,
 ) -> np.ndarray:
     return _v04_ctf_candidate_scores(
         observed,
@@ -5284,6 +5372,7 @@ def _v04_tilt_global_score_candidates(
         wavelength_A,
         theoretical_power=4.0,
         batch_size=config.fit_batch_size,
+        graph=graph,
     )
 
 @dataclass
@@ -5361,6 +5450,7 @@ def _v04_make_tilt_score_context(
 def _v04_tilt_local_scores(
     candidates: np.ndarray,
     context: _V04TiltScoreContext,
+    graph: _V04SimplexGraph | None = None,
 ) -> np.ndarray:
     """Score candidates with one global Pearson coefficient.
 
@@ -5375,17 +5465,8 @@ def _v04_tilt_local_scores(
     base_phase = context.base_phase
     config = context.config
     device = observed.device
-    dtype = observed.dtype
 
-    candidates_np = np.asarray(candidates, dtype=np.float32)
-    all_scores: list[torch.Tensor] = []
-    for candidate_start in range(
-        0, candidates_np.shape[0], config.tilt_candidate_batch_size
-    ):
-        chunk_np = candidates_np[
-            candidate_start:candidate_start + config.tilt_candidate_batch_size
-        ]
-        chunk = torch.as_tensor(chunk_np, dtype=dtype, device=device)
+    def score_chunk(chunk: torch.Tensor) -> torch.Tensor:
         axis = torch.deg2rad(chunk[:, 0])
         tilt = torch.deg2rad(chunk[:, 1])
         mean_defocus = chunk[:, 2]
@@ -5411,15 +5492,15 @@ def _v04_tilt_local_scores(
                 observed.shape[0], tile_start + config.tilt_tile_batch_size
             )
             local = local_mean[:, tile_start:tile_stop]
-            phase = (
-                coefficient[None, None, :] * local[:, :, None]
-                + base_phase[None, None, :]
-            )
-            theory = torch.sin(phase).square()
+            # This private buffer is the largest candidate x tile x pixel
+            # allocation. Reuse it without fusing operations or regrouping sums.
+            theory = coefficient[None, None, :] * local[:, :, None]
+            theory.add_(base_phase[None, None, :]).sin_().square_()
             obs = observed[tile_start:tile_stop][None, :, :]
             sum_x += theory.sum(dim=(1, 2)).to(torch.float64)
             sum_x2 += theory.square().sum(dim=(1, 2)).to(torch.float64)
             sum_xy += (theory * obs).sum(dim=(1, 2)).to(torch.float64)
+            del theory
         mean_x = sum_x / context.count
         var_x = (
             sum_x2 / context.count - mean_x.square()
@@ -5427,11 +5508,12 @@ def _v04_tilt_local_scores(
         covariance = sum_xy / context.count - mean_x * context.mean_y
         scores = covariance / torch.sqrt(var_x * context.var_y)
         excess = (chunk[:, 1].abs() - 85.0).clamp_min(0.0) / 5.0
-        all_scores.append(scores - excess.to(scores.dtype))
-    return (
-        torch.cat(all_scores).detach().cpu().numpy()
-        .astype(np.float64, copy=False)
+        return scores - excess.to(scores.dtype)
+
+    return _v04_score_chunks(
+        candidates, observed, config.tilt_candidate_batch_size, score_chunk, graph
     )
+
 
 def _v04_build_tilt_data(
     local_spectra: torch.Tensor,
@@ -5514,6 +5596,8 @@ def _v04_fit_tilt_frontend(
     image: torch.Tensor,
     input_pixel_size_A: float,
     config: CtffindConfig,
+    *,
+    graph_pools: Optional[dict] = None,
 ) -> _V04TiltFrontendResult:
     """Exact 0.4 local CTFTilt frontend, stopping before spectrum correction."""
     compatibility = _make_v04_tilt_config(config)
@@ -5585,6 +5669,9 @@ def _v04_fit_tilt_frontend(
     checkpoint("tilt_frontend_rough_defocus_grid_s")
     best_defocus = float(defocus_values[int(np.argmax(rough_scores))])
 
+    use_graph = image.is_cuda and torch.version.cuda is not None
+    global_graph = _V04SimplexGraph(graph_pools, "rough") if use_graph else None
+
     def global_objective(parameters: np.ndarray) -> np.ndarray:
         params = np.asarray(parameters, dtype=np.float64).copy()
         penalties = np.zeros(params.shape[0], dtype=np.float64)
@@ -5603,6 +5690,7 @@ def _v04_fit_tilt_frontend(
             params,
             compatibility,
             wavelength,
+            graph=global_graph,
         ) - penalties
 
     global_start = np.asarray([best_defocus, best_defocus, 0.0], dtype=np.float64)
@@ -5657,10 +5745,12 @@ def _v04_fit_tilt_frontend(
     best_index = int(np.argmax(coarse_scores))
     coarse_best = coarse_candidates[best_index].copy()
 
+    local_graph = _V04SimplexGraph(graph_pools, "local") if use_graph else None
+
     def local_objective(parameters: np.ndarray) -> np.ndarray:
         params = np.asarray(parameters, dtype=np.float64).copy()
         params[:, 0] = np.mod(params[:, 0], 360.0)
-        scores = _v04_tilt_local_scores(params, score_context)
+        scores = _v04_tilt_local_scores(params, score_context, graph=local_graph)
         mean = params[:, 2]
         penalty = np.maximum(0.0, compatibility.minimum_defocus_A - mean) / 1000.0
         penalty += np.maximum(0.0, mean - compatibility.maximum_defocus_A) / 1000.0
@@ -5883,6 +5973,7 @@ class TorchCtffindPowell:
         self.device = _resolve_device(config.device)
         self.dtype = torch.float32
         self.optimizer_dtype = torch.float64
+        self._graph_pools: dict = {}
         self.wavelength_A = _electron_wavelength_A(config.acceleration_voltage_kV)
         self.spherical_aberration_A = config.spherical_aberration_mm * 1.0e7
         self.amplitude_phase_rad = _amplitude_contrast_phase(config.amplitude_contrast)
@@ -5948,37 +6039,6 @@ class TorchCtffindPowell:
             (norm_curve[:, None] * norm_ctf[None, :]).clamp_min(1.0e-30)
         )
 
-    def _score_1d_per_image(
-        self,
-        curve: _OneDimensionalCurve,
-        defocus_A: torch.Tensor,
-        *,
-        ctf_squared: bool = False,
-    ) -> torch.Tensor:
-        low = 1.0 / self.config.minimum_resolution_A
-        high = 1.0 / self.config.maximum_resolution_A
-        mask = (curve.frequencies_Ainv > low) & (curve.frequencies_Ainv < high)
-        experimental = curve.values[:, mask]
-        frequencies = curve.frequencies_Ainv[mask]
-        theoretical = _ctf_abs_1d(
-            frequencies,
-            defocus_A.to(self.dtype),
-            self.wavelength_A,
-            self.spherical_aberration_A,
-            self.amplitude_phase_rad,
-            self.config.fixed_phase_shift_rad,
-        )
-        if ctf_squared:
-            theoretical = theoretical.square()
-            experimental = experimental - experimental.mean(dim=1, keepdim=True)
-            theoretical = theoretical - theoretical.mean(dim=1, keepdim=True)
-        numerator = torch.sum(experimental * theoretical, dim=1)
-        norm_curve = torch.sum(experimental.square(), dim=1)
-        norm_ctf = torch.sum(theoretical.square(), dim=1)
-        return numerator / torch.sqrt(
-            (norm_curve * norm_ctf).clamp_min(1.0e-30)
-        )
-
     def _coarse_and_refine_mean_defocus_batch(
         self,
         curve: _OneDimensionalCurve,
@@ -6008,22 +6068,33 @@ class TorchCtffindPowell:
             lower = torch.full_like(lower, -span)
             upper = torch.full_like(upper, span)
 
+        # This support is fixed through the line search. Boolean indexing
+        # inside the objective would force a host sync on every evaluation
+        # and prevent CUDA graph capture.
+        mask = ((curve.frequencies_Ainv > 1.0 / cfg.minimum_resolution_A)
+                & (curve.frequencies_Ainv < 1.0 / cfg.maximum_resolution_A))
+        experimental = curve.values[:, mask]
+        frequencies = curve.frequencies_Ainv[mask]
+        if ctf_squared:
+            experimental = experimental - experimental.mean(dim=1, keepdim=True)
+        norm_curve = torch.sum(experimental.square(), dim=1)
+
         def objective(u: torch.Tensor) -> torch.Tensor:
             defocus = coarse_opt + u * scale
-            return -self._score_1d_per_image(
-                curve, defocus, ctf_squared=ctf_squared
-            ).to(self.optimizer_dtype)
+            theoretical = _ctf_abs_1d(
+                frequencies, defocus.to(self.dtype), self.wavelength_A,
+                self.spherical_aberration_A, self.amplitude_phase_rad,
+                cfg.fixed_phase_shift_rad,
+            )
+            if ctf_squared:
+                theoretical = theoretical.square()
+                theoretical = theoretical - theoretical.mean(dim=1, keepdim=True)
+            numerator = torch.sum(experimental * theoretical, dim=1)
+            norm_ctf = torch.sum(theoretical.square(), dim=1)
+            score = numerator / torch.sqrt((norm_curve * norm_ctf).clamp_min(1.0e-30))
+            return -score.to(self.optimizer_dtype)
 
         f0 = objective(torch.zeros_like(lower))
-    #    scalar = _batched_minimize_scalar_bounded(
-    #        objective,
-    #        lower,
-    #        upper,
-    #        xatol=cfg.powell_xtol,
-    #        maxiter=cfg.powell_maxiter_1d,
-    #        f_at_zero=f0,
-    #        check_interval=cfg.optimizer_check_interval,
-    #    )
         scalar = _batched_minimize_scalar_local_bracket(
             objective,
             lower,
@@ -6033,6 +6104,8 @@ class TorchCtffindPowell:
             f_at_zero=f0,
             check_interval=cfg.optimizer_check_interval,
             initial_step=1.0,
+            graph=(_CudaBrentGraph(self._graph_pools, "defocus")
+                   if lower.is_cuda and torch.version.cuda is not None else None),
         )
         refined = coarse_opt + scalar.x * scale
         result = _BatchedOptimizationResult(
@@ -6045,6 +6118,14 @@ class TorchCtffindPowell:
         )
         return coarse, refined, result
 
+    def _phase_terms_2d(self, fit_data: _SpectrumFitData) -> tuple[torch.Tensor, torch.Tensor]:
+        # Neither term changes during Powell refinement. Keep the original
+        # multiplication order so float32 phases round in the same way.
+        freq2 = fit_data.frequency_squared_Ainv2[None]
+        factor = PI * self.wavelength_A * freq2
+        aberration = 0.5 * self.wavelength_A * self.wavelength_A * freq2 * self.spherical_aberration_A
+        return factor, aberration
+
     def _score_2d_batch(
         self,
         fit_data: _SpectrumFitData,
@@ -6052,6 +6133,7 @@ class TorchCtffindPowell:
         defocus2_A: torch.Tensor,
         angle_rad: torch.Tensor,
         *,
+        phase_terms: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         ctf_squared: bool = False,
         apply_astigmatism_penalty: bool = True,
     ) -> torch.Tensor:
@@ -6067,22 +6149,11 @@ class TorchCtffindPowell:
             + torch.cos(2.0 * (fit_data.azimuth_rad[None] - angle))
             * defocus_difference
         )
-        frequency_squared = fit_data.frequency_squared_Ainv2[None]
-        phase = (
-            PI
-            * self.wavelength_A
-            * frequency_squared
-            * (
-                effective_defocus
-                - 0.5
-                * self.wavelength_A
-                * self.wavelength_A
-                * frequency_squared
-                * self.spherical_aberration_A
-            )
-            + self.config.fixed_phase_shift_rad
-            + self.amplitude_phase_rad
-        )
+        if phase_terms is None:
+            phase_terms = self._phase_terms_2d(fit_data)
+        factor, aberration = phase_terms
+        phase = factor * (effective_defocus - aberration)
+        phase = phase + self.config.fixed_phase_shift_rad + self.amplitude_phase_rad
         theoretical = torch.sin(phase).abs()
         if ctf_squared:
             theoretical = theoretical.square()
@@ -6146,6 +6217,8 @@ class TorchCtffindPowell:
             angle = angle0 + x[:, 2] * angle_scale
             return d1, d2, angle
 
+        phase_terms = self._phase_terms_2d(fit_data)
+
         def objective(x: torch.Tensor) -> torch.Tensor:
             d1, d2, angle = decode(x)
             return -self._score_2d_batch(
@@ -6153,6 +6226,7 @@ class TorchCtffindPowell:
                 d1,
                 d2,
                 angle,
+                phase_terms=phase_terms,
                 ctf_squared=ctf_squared,
                 apply_astigmatism_penalty=apply_astigmatism_penalty,
             ).to(self.optimizer_dtype)
@@ -6166,6 +6240,7 @@ class TorchCtffindPowell:
             ftol=cfg.powell_ftol,
             maxiter=cfg.powell_maxiter_2d,
             graph_lines=self.device.type == "cuda" and torch.version.cuda is not None,
+            graph_pools=self._graph_pools,
             line_maxiter=cfg.powell_line_maxiter,
             check_interval=cfg.optimizer_check_interval,
         )
@@ -6181,6 +6256,7 @@ class TorchCtffindPowell:
             d1,
             d2,
             angle,
+            phase_terms=phase_terms,
             ctf_squared=ctf_squared,
             apply_astigmatism_penalty=apply_astigmatism_penalty,
         )
@@ -7252,6 +7328,7 @@ class TorchCtffindPowell:
             ftol=cfg.powell_ftol,
             maxiter=cfg.thickness_refine_maxiter,
             graph_lines=self.device.type == "cuda" and torch.version.cuda is not None,
+            graph_pools=self._graph_pools,
             line_maxiter=cfg.powell_line_maxiter,
             check_interval=cfg.optimizer_check_interval,
         )
@@ -7532,6 +7609,7 @@ class TorchCtffindPowell:
         micrographs: Sequence[np.ndarray],
         *,
         pixel_size_A: float,
+        _staging: Optional[torch.Tensor] = None,
     ) -> _FilteredSpectrumBundle:
         """Build whole-image spectra and apply the shared full-2D filter."""
         timing_enabled = bool(self.config.timing)
@@ -7564,14 +7642,15 @@ class TorchCtffindPowell:
                 if len(shape) != 2 or any(np.shape(x) != shape for x in micrographs):
                     raise ValueError("All micrographs in a preprocessing batch must share one 2-D shape")
                 batch_shape = (len(micrographs), *shape)
-                try:
-                    staging = torch.empty(batch_shape, dtype=self.dtype, device="cpu", pin_memory=True)
-                except RuntimeError:
-                    # Large camera frames can exceed the OS's pinned-memory limit.
-                    staging = torch.empty(batch_shape, dtype=self.dtype, device="cpu")
-                host = staging.numpy()
-                for i, image in enumerate(micrographs):
-                    host[i] = image
+                if _staging is not None:
+                    staging = _staging[:len(micrographs)]
+                    if tuple(staging.shape) != batch_shape or staging.dtype != self.dtype:
+                        raise ValueError("Incompatible micrograph transfer buffer")
+                else:
+                    staging = _allocate_transfer_buffer(batch_shape, self.device, self.dtype)
+                    host = staging.numpy()
+                    for i, image in enumerate(micrographs):
+                        host[i] = image
             else:
                 shape = np.asarray(micrographs[0]).shape
                 arrays: list[np.ndarray] = []
@@ -8145,7 +8224,7 @@ class TorchCtffindPowell:
                     image_array, device=self.device, dtype=self.dtype
                 )
             frontend = _v04_fit_tilt_frontend(
-                image_tensor, pixel_size_A, cfg
+                image_tensor, pixel_size_A, cfg, graph_pools=self._graph_pools
             )
             if frontend.timings:
                 for name, seconds in frontend.timings.items():
@@ -8471,6 +8550,9 @@ class _MicrographRecord:
     ctf_path: Path
     ctf_image_name: str
     timings: Optional[dict[str, float]] = None
+    # Only the first record owns the complete transfer buffer. Other array
+    # views hold their storage until preprocessing has succeeded.
+    staging: Optional[torch.Tensor] = None
 
 
 def _relion_path(path: str | Path) -> str:
@@ -8511,37 +8593,92 @@ def _tilt_png_path_for_input(
     return png_dir / f"{stem}_ctftilt.png"
 
 
+def _allocate_transfer_buffer(shape, device, dtype=torch.float32):
+    # Pin on the intended CUDA device even when running on the reader thread.
+    with torch.cuda.device(device):
+        try:
+            return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        except RuntimeError:
+            return torch.empty(shape, dtype=dtype, device="cpu")
+
+
+def _copy_mrc_plane(path: str, data: np.ndarray, target: np.ndarray) -> None:
+    """Use the offset parsed by mrcfile, including any extended header."""
+    if (isinstance(data, np.memmap) and data.dtype == target.dtype
+            and data.flags.c_contiguous and data.offset is not None):
+        # On Windows a sequential read avoids a page fault per mmap page.
+        # The file remains open in mrcfile for header/shape validation.
+        with open(path, "rb", buffering=0) as stream:
+            stream.seek(data.offset)
+            remaining = memoryview(target).cast("B")
+            while remaining:
+                n = stream.readinto(remaining)
+                if not n:
+                    raise EOFError(f"{path}: incomplete MRC data")
+                remaining = remaining[n:]
+    else:
+        # Includes non-native byte order and integer/half precision MRC modes.
+        target[:] = data
+
+
 def _iter_micrograph_records(
     paths: Sequence[str],
     config: CtffindConfig,
     ctf_dir: Path,
+    *,
+    stage_device: Optional[torch.device] = None,
+    continue_on_error: bool = False,
 ) -> Iterator[_MicrographRecord]:
     used_ctf_paths: dict[Path, str] = {}
-    for path in paths:
+    buffer = None
+    buffer_key = None
+    slot = 0
+    for index, path in enumerate(paths):
+        batch_owner = None
         read_started = time.perf_counter()
-        with mrcfile.mmap(path, mode='r', permissive=True) as mrc:
-            data = mrc.data
-            header_pixel = _pixel_size_from_mrc(mrc)
-            pixel_size = config.pixel_size_A or header_pixel
-            if pixel_size is None:
-                raise ValueError(
-                    f'{path}: pixel size not supplied and absent from MRC header'
-                )
-            if data.ndim == 2:
-                image_count = 1
-                image_index = 1
-                image_array = np.array(
-                    data, dtype=np.float32, copy=True, order='C'
-                )
-            elif data.ndim == 3:
-                raise ValueError(
-                    f'{path}: 3-D MRC stacks/movies are intentionally '
-                    'unsupported; provide one 2-D micrograph per file'
-                )
-            else:
-                raise ValueError(
-                    f'{path}: expected one 2-D MRC, got {data.shape}'
-                )
+        try:
+            with mrcfile.mmap(path, mode='r', permissive=True) as mrc:
+                data = mrc.data
+                header_pixel = _pixel_size_from_mrc(mrc)
+                pixel_size = config.pixel_size_A or header_pixel
+                if pixel_size is None:
+                    raise ValueError(
+                        f'{path}: pixel size not supplied and absent from MRC header'
+                    )
+                if data.ndim == 2:
+                    image_count = 1
+                    image_index = 1
+                    if stage_device is None:
+                        image_array = np.empty(data.shape, dtype=np.float32)
+                        _copy_mrc_plane(path, data, image_array)
+                    else:
+                        # Keep the grouping rule identical to _iter_compatible_batches.
+                        key = (data.shape, round(pixel_size, 8))
+                        if key != buffer_key or buffer is None or slot == len(buffer):
+                            count = min(config.preprocess_batch_size, len(paths) - index)
+                            buffer = _allocate_transfer_buffer((count, *data.shape), stage_device)
+                            buffer_key, slot = key, 0
+                            batch_owner = buffer
+                        image_array = buffer[slot].numpy()
+                        slot += 1
+                        _copy_mrc_plane(path, data, image_array)
+                elif data.ndim == 3:
+                    raise ValueError(
+                        f'{path}: 3-D MRC stacks/movies are intentionally '
+                        'unsupported; provide one 2-D micrograph per file'
+                    )
+                else:
+                    raise ValueError(
+                        f'{path}: expected one 2-D MRC, got {data.shape}'
+                    )
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            # A failed read may have partially filled a transfer slot.
+            # Begin a new batch even if the next valid image has the same shape.
+            buffer = None
+            print(f"ERROR: {path}: {exc}", file=sys.stderr)
+            continue
         read_seconds = time.perf_counter() - read_started
 
         ctf_path = _diagnostic_path_for_input(
@@ -8563,6 +8700,7 @@ def _iter_micrograph_records(
             image_index_1based=image_index,
             image_count=image_count,
             array=image_array,
+            staging=batch_owner,
             pixel_size_A=float(pixel_size),
             micrograph_name=micrograph_name,
             ctf_path=ctf_path,
@@ -8581,12 +8719,16 @@ def _iter_compatible_batches(
     key = None
     for record in records:
         record_key = (record.array.shape, round(record.pixel_size_A, 8))
-        if batch and (record_key != key or len(batch) >= batch_size):
+        if batch and (record_key != key or record.staging is not None):
             yield batch
             batch = []
         if not batch:
             key = record_key
         batch.append(record)
+        # Hand a full batch to the GPU before reading its successor.
+        if len(batch) == batch_size:
+            yield batch
+            batch = []
     if batch:
         yield batch
 
@@ -8921,6 +9063,7 @@ def fit_mrc_files(
     _print_progress: bool = True,
     _paths_are_expanded: bool = False,
     _skip_header_validation: bool = False,
+    _checkpoint_every: int = 0,
 ) -> list[CtfFitResult]:
     """Run the two-stage raw-image/preprocessed-spectrum GPU pipeline."""
     program_started = time.perf_counter()
@@ -8936,54 +9079,26 @@ def fit_mrc_files(
             time.perf_counter() - stage_started
         )
     estimator = _estimator if _estimator is not None else TorchCtffindPowell(config)
-    output_path = Path(output_star).resolve()
-    ctf_dir = (
-        Path(ctf_output_dir).resolve()
-        if ctf_output_dir is not None
-        else output_path.parent
+    layout = _resolve_aggregate_output_layout(
+        output_star, ctf_output_dir, save_filtered_spectra_dir,
+        tilt_png_output_dir, extended_results_tsv, output_ctffind,
+        output_avrot, debug_output_dir, timing_json,
     )
-    ctf_dir.mkdir(parents=True, exist_ok=True)
-    tilt_png_dir = (
-        Path(tilt_png_output_dir).resolve()
-        if tilt_png_output_dir is not None
-        else output_path.parent / "ctffind5_tilt_png"
-    )
-    if config.fit_tilt and write_tilt_png:
-        tilt_png_dir.mkdir(parents=True, exist_ok=True)
-    extended_tsv_path = (
-        Path(extended_results_tsv).resolve()
-        if extended_results_tsv is not None
-        else output_path.with_name(output_path.stem + ".tsv")
-    )
-    ctffind_text_path = (
-        Path(output_ctffind).resolve()
-        if output_ctffind is not None
-        else output_path.with_name(output_path.stem + ".txt")
-    )
-    avrot_path = (
-        Path(output_avrot).resolve()
-        if output_avrot is not None
-        else output_path.with_name(output_path.stem + "_avrot.txt")
-    )
-    debug_dir = (
-        Path(debug_output_dir).resolve()
-        if debug_output_dir is not None else output_path.parent / "ctffind5_debug"
-    )
-    if config.debug:
-        debug_dir.mkdir(parents=True, exist_ok=True)
-    timing_path = (
-        Path(timing_json).resolve()
-        if timing_json is not None else output_path.with_name(output_path.stem + "_timing.json")
-    )
-    spectra_dir = None
-    if save_filtered_spectra_dir:
-        spectra_dir = Path(save_filtered_spectra_dir).resolve()
-        spectra_dir.mkdir(parents=True, exist_ok=True)
+    output_path = layout.output_path
+    ctf_dir, tilt_png_dir = layout.ctf_dir, layout.tilt_png_dir
+    extended_tsv_path = layout.extended_tsv_path
+    ctffind_text_path = layout.ctffind_text_path
+    avrot_path, debug_dir = layout.avrot_path, layout.debug_dir
+    timing_path, spectra_dir = layout.timing_path, layout.spectra_dir
+    if _write_aggregate_outputs:
+        # Also reject collisions before writing the first single-device batch.
+        _prepare_output_directories(layout, config, write_tilt_png)
+        _validate_parallel_output_collisions(paths, layout, config, write_tilt_png=write_tilt_png)
 
     stage_started = time.perf_counter()
     total_images = (
         len(paths)
-        if _skip_header_validation
+        if _skip_header_validation or continue_on_error
         else sum(_count_mrc_micrographs(path) for path in paths)
     )
     if config.timing:
@@ -9000,11 +9115,15 @@ def fit_mrc_files(
             f"Preprocessing batch size: {config.preprocess_batch_size}; "
             f"fitting batch size: {config.fit_batch_size}"
         )
+        if config.estimate_thickness:
+            print(f"Thickness refinement batch size: {config.thickness_refine_batch_size}")
         print(
             f"Optimizer convergence check interval: "
             f"{config.optimizer_check_interval} iterations"
         )
 
+    last_written = -1
+    fit_index = 0
     pending_records: list[_MicrographRecord] = []
     pending_chunks: list[torch.Tensor] = []
     pending_masked_chunks: list[torch.Tensor] = []
@@ -9060,233 +9179,246 @@ def fit_mrc_files(
     ) -> None:
         nonlocal processed
         for i, (record, result) in enumerate(zip(batch_records, batch_results)):
-            selected_diagnostic = (
-                diagnostics[i] if diagnostics is not None else None
-            )
-            selected_filtered = (
-                filtered[i] if filtered is not None else None
-            )
-            selected_fitting_pixel = result.pixel_size_for_fitting_A
-            tilt_debug_spectra: Optional[dict[str, np.ndarray]] = None
-            record_timings = dict(record.timings or {})
-            initial_fit_timings = dict(result.timings or {})
-            timings_merged = False
-            if config.fit_tilt:
-                result.global_thon_rings_good_fit_resolution_A = (
-                    result.thon_rings_good_fit_resolution_A
+            try:
+                selected_diagnostic = (
+                    diagnostics[i] if diagnostics is not None else None
                 )
-                try:
-                    if record.array is None:
-                        raise RuntimeError("Raw micrograph was released before tilt fitting")
-                    tilt = estimator.fit_tilt_micrograph(
-                        record.array,
-                        result,
-                        return_diagnostic_map=write_diagnostic_maps,
+                selected_filtered = (
+                    filtered[i] if filtered is not None else None
+                )
+                selected_fitting_pixel = result.pixel_size_for_fitting_A
+                tilt_debug_spectra: Optional[dict[str, np.ndarray]] = None
+                record_timings = dict(record.timings or {})
+                initial_fit_timings = dict(result.timings or {})
+                timings_merged = False
+                if config.fit_tilt:
+                    result.global_thon_rings_good_fit_resolution_A = (
+                        result.thon_rings_good_fit_resolution_A
                     )
-                    result.tilt_message = tilt.message
-                    tilt_debug_spectra = tilt.debug_spectra
-                    result.coarse_tilt_angle_deg = tilt.coarse_tilt_angle_deg
-                    result.coarse_tilt_axis_deg = tilt.coarse_tilt_axis_deg
-                    result.tilt_total_tiles = int(tilt.tile_plane_inlier.size)
-                    result.tilt_valid_tiles = int(np.sum(tilt.tile_plane_inlier))
-                    if tilt.success:
-                        result.tilt_fitted = True
-                        result.defocus1_A = tilt.center_defocus1_A
-                        result.defocus2_A = tilt.center_defocus2_A
-                        result.astigmatism_angle_deg = (
-                            tilt.astigmatism_angle_rad * 180.0 / PI
+                    try:
+                        if record.array is None:
+                            raise RuntimeError("Raw micrograph was released before tilt fitting")
+                        tilt = estimator.fit_tilt_micrograph(
+                            record.array,
+                            result,
+                            return_diagnostic_map=write_diagnostic_maps,
                         )
-                        result.defocus_gradient_x = tilt.gradient_x
-                        result.defocus_gradient_y = tilt.gradient_y
-                        result.tilt_angle_deg = tilt.tilt_angle_deg
-                        result.tilt_axis_deg = tilt.tilt_axis_deg
-                        result.tilt_score = tilt.score
-                        result.tilt_good_fit_resolution_A = tilt.good_fit_resolution_A
-                        result.tilt_residual_rms_A = tilt.residual_rms_A
-                        if tilt.final_ctf_result is not None:
-                            final_ctf = tilt.final_ctf_result
-                            result.score = final_ctf.score
-                            result.thon_rings_good_fit_resolution_A = (
-                                final_ctf.thon_rings_good_fit_resolution_A
+                        result.tilt_message = tilt.message
+                        tilt_debug_spectra = tilt.debug_spectra
+                        result.coarse_tilt_angle_deg = tilt.coarse_tilt_angle_deg
+                        result.coarse_tilt_axis_deg = tilt.coarse_tilt_axis_deg
+                        result.tilt_total_tiles = int(tilt.tile_plane_inlier.size)
+                        result.tilt_valid_tiles = int(np.sum(tilt.tile_plane_inlier))
+                        if tilt.success:
+                            result.tilt_fitted = True
+                            result.defocus1_A = tilt.center_defocus1_A
+                            result.defocus2_A = tilt.center_defocus2_A
+                            result.astigmatism_angle_deg = (
+                                tilt.astigmatism_angle_rad * 180.0 / PI
                             )
-                            result.ctf_aliasing_resolution_A = (
-                                final_ctf.ctf_aliasing_resolution_A
-                            )
-                            result.coarse_defocus_A = final_ctf.coarse_defocus_A
-                            result.refined_mean_defocus_A = final_ctf.refined_mean_defocus_A
-                            result.initial_astigmatism_angle_deg = (
-                                final_ctf.initial_astigmatism_angle_deg
-                            )
-                            result.powell_1d_success = final_ctf.powell_1d_success
-                            result.powell_2d_success = final_ctf.powell_2d_success
-                            result.powell_1d_nfev = final_ctf.powell_1d_nfev
-                            result.powell_2d_nfev = final_ctf.powell_2d_nfev
-                            result.powell_1d_message = final_ctf.powell_1d_message
-                            result.powell_2d_message = final_ctf.powell_2d_message
-                            result.pixel_size_for_fitting_A = (
-                                final_ctf.pixel_size_for_fitting_A
-                            )
-                            result.avrot_spatial_frequency_Ainv = final_ctf.avrot_spatial_frequency_Ainv
-                            result.avrot_rotational_average_no_astig = final_ctf.avrot_rotational_average_no_astig
-                            result.avrot_rotational_average_astig = final_ctf.avrot_rotational_average_astig
-                            result.avrot_rotational_average_fit = final_ctf.avrot_rotational_average_fit
-                            result.avrot_fit_frc = final_ctf.avrot_fit_frc
-                            result.avrot_fit_frc_sigma = final_ctf.avrot_fit_frc_sigma
-                            result.debug = final_ctf.debug
-                            combined_timings = dict(record_timings)
-                            for name, seconds in initial_fit_timings.items():
-                                _add_timing(
-                                    combined_timings,
-                                    'initial_' + name,
-                                    seconds,
+                            result.defocus_gradient_x = tilt.gradient_x
+                            result.defocus_gradient_y = tilt.gradient_y
+                            result.tilt_angle_deg = tilt.tilt_angle_deg
+                            result.tilt_axis_deg = tilt.tilt_axis_deg
+                            result.tilt_score = tilt.score
+                            result.tilt_good_fit_resolution_A = tilt.good_fit_resolution_A
+                            result.tilt_residual_rms_A = tilt.residual_rms_A
+                            if tilt.final_ctf_result is not None:
+                                final_ctf = tilt.final_ctf_result
+                                result.score = final_ctf.score
+                                result.thon_rings_good_fit_resolution_A = (
+                                    final_ctf.thon_rings_good_fit_resolution_A
                                 )
-                            for name, seconds in (final_ctf.timings or {}).items():
-                                _add_timing(combined_timings, name, seconds)
-                            result.timings = combined_timings
-                            timings_merged = True
-                        if tilt.filtered_spectrum is not None:
-                            selected_filtered = tilt.filtered_spectrum
-                        if tilt.diagnostic_map is not None:
-                            selected_diagnostic = tilt.diagnostic_map
-                        selected_fitting_pixel = result.pixel_size_for_fitting_A
-                        if config.estimate_thickness:
-                            result.ice_thickness_fitted = tilt.ice_thickness_fitted
-                            result.ice_thickness_A = tilt.ice_thickness_A
-                            result.ice_thickness_score = tilt.ice_thickness_score
-                            result.ice_thickness_message = tilt.ice_thickness_message
-                        if write_tilt_png and tilt.tile_centers_x_A.size > 0:
-                            png_path = _tilt_png_path_for_input(
-                                record.source_file,
-                                record.image_index_1based,
-                                record.image_count,
-                                tilt_png_dir,
-                            )
-                            png_started = time.perf_counter()
-                            _write_tilt_png(png_path, tilt)
-                            if config.timing:
-                                target = result.timings if result.timings is not None else {}
-                                _add_timing(
-                                    target, 'output_tilt_png_write_s',
-                                    time.perf_counter() - png_started,
+                                result.ctf_aliasing_resolution_A = (
+                                    final_ctf.ctf_aliasing_resolution_A
                                 )
-                                result.timings = target
-                            result.tilt_png_name = _relion_path(png_path)
-                except Exception as tilt_exc:
-                    result.tilt_message = f"Tilt fitting failed: {tilt_exc}"
-                    if not continue_on_error:
-                        raise
-                    print(
-                        f"WARNING: {Path(record.source_file).name}: "
-                        f"{result.tilt_message}",
-                        file=sys.stderr,
-                    )
-            if config.fit_tilt:
-                record.array = None
-            if not timings_merged:
-                combined_timings = dict(record_timings)
-                for name, seconds in initial_fit_timings.items():
-                    _add_timing(combined_timings, name, seconds)
-                result.timings = combined_timings if config.timing else result.timings
+                                result.coarse_defocus_A = final_ctf.coarse_defocus_A
+                                result.refined_mean_defocus_A = final_ctf.refined_mean_defocus_A
+                                result.initial_astigmatism_angle_deg = (
+                                    final_ctf.initial_astigmatism_angle_deg
+                                )
+                                result.powell_1d_success = final_ctf.powell_1d_success
+                                result.powell_2d_success = final_ctf.powell_2d_success
+                                result.powell_1d_nfev = final_ctf.powell_1d_nfev
+                                result.powell_2d_nfev = final_ctf.powell_2d_nfev
+                                result.powell_1d_message = final_ctf.powell_1d_message
+                                result.powell_2d_message = final_ctf.powell_2d_message
+                                result.pixel_size_for_fitting_A = (
+                                    final_ctf.pixel_size_for_fitting_A
+                                )
+                                result.avrot_spatial_frequency_Ainv = final_ctf.avrot_spatial_frequency_Ainv
+                                result.avrot_rotational_average_no_astig = final_ctf.avrot_rotational_average_no_astig
+                                result.avrot_rotational_average_astig = final_ctf.avrot_rotational_average_astig
+                                result.avrot_rotational_average_fit = final_ctf.avrot_rotational_average_fit
+                                result.avrot_fit_frc = final_ctf.avrot_fit_frc
+                                result.avrot_fit_frc_sigma = final_ctf.avrot_fit_frc_sigma
+                                result.debug = final_ctf.debug
+                                combined_timings = dict(record_timings)
+                                for name, seconds in initial_fit_timings.items():
+                                    _add_timing(
+                                        combined_timings,
+                                        'initial_' + name,
+                                        seconds,
+                                    )
+                                for name, seconds in (final_ctf.timings or {}).items():
+                                    _add_timing(combined_timings, name, seconds)
+                                result.timings = combined_timings
+                                timings_merged = True
+                            if tilt.filtered_spectrum is not None:
+                                selected_filtered = tilt.filtered_spectrum
+                            if tilt.diagnostic_map is not None:
+                                selected_diagnostic = tilt.diagnostic_map
+                            selected_fitting_pixel = result.pixel_size_for_fitting_A
+                            if config.estimate_thickness:
+                                result.ice_thickness_fitted = tilt.ice_thickness_fitted
+                                result.ice_thickness_A = tilt.ice_thickness_A
+                                result.ice_thickness_score = tilt.ice_thickness_score
+                                result.ice_thickness_message = tilt.ice_thickness_message
+                            if write_tilt_png and tilt.tile_centers_x_A.size > 0:
+                                png_path = _tilt_png_path_for_input(
+                                    record.source_file,
+                                    record.image_index_1based,
+                                    record.image_count,
+                                    tilt_png_dir,
+                                )
+                                png_started = time.perf_counter()
+                                _write_tilt_png(png_path, tilt)
+                                if config.timing:
+                                    target = result.timings if result.timings is not None else {}
+                                    _add_timing(
+                                        target, 'output_tilt_png_write_s',
+                                        time.perf_counter() - png_started,
+                                    )
+                                    result.timings = target
+                                result.tilt_png_name = _relion_path(png_path)
+                    except Exception as tilt_exc:
+                        result.tilt_message = f"Tilt fitting failed: {tilt_exc}"
+                        if not continue_on_error:
+                            raise
+                        print(
+                            f"WARNING: {Path(record.source_file).name}: "
+                            f"{result.tilt_message}",
+                            file=sys.stderr,
+                        )
+                if config.fit_tilt:
+                    record.array = None
+                if not timings_merged:
+                    combined_timings = dict(record_timings)
+                    for name, seconds in initial_fit_timings.items():
+                        _add_timing(combined_timings, name, seconds)
+                    result.timings = combined_timings if config.timing else result.timings
 
-            if write_diagnostic_maps and selected_diagnostic is not None:
-                output_started = time.perf_counter()
-                _write_diagnostic_ctf(
-                    record.ctf_path,
-                    selected_diagnostic,
-                    selected_fitting_pixel,
-                )
-                if config.timing:
-                    target = result.timings if result.timings is not None else {}
-                    _add_timing(
-                        target, 'output_diagnostic_ctf_write_s',
-                        time.perf_counter() - output_started,
+                if write_diagnostic_maps and selected_diagnostic is not None:
+                    output_started = time.perf_counter()
+                    _write_diagnostic_ctf(
+                        record.ctf_path,
+                        selected_diagnostic,
+                        selected_fitting_pixel,
                     )
-                    result.timings = target
-            if spectra_dir is not None and selected_filtered is not None:
-                spectrum_name = record.ctf_path.stem + "_filtered_spectrum.mrc"
-                spectrum_path = spectra_dir / spectrum_name
-                output_started = time.perf_counter()
-                with mrcfile.new(spectrum_path, overwrite=True) as output:
-                    output.set_data(np.asarray(selected_filtered, dtype=np.float32))
-                    output.voxel_size = selected_fitting_pixel
-                if config.timing:
-                    target = result.timings if result.timings is not None else {}
-                    _add_timing(
-                        target, 'output_filtered_spectrum_write_s',
-                        time.perf_counter() - output_started,
-                    )
-                    result.timings = target
-            results.append(result)
-            if config.debug:
-                debug_json = debug_dir / f"{record.ctf_path.stem}_debug.json"
-                _write_result_debug_json(debug_json, result)
-                if selected_filtered is not None:
-                    debug_spectrum = debug_dir / f"{record.ctf_path.stem}_filtered_spectrum.mrc"
-                    with mrcfile.new(debug_spectrum, overwrite=True) as output:
+                    if config.timing:
+                        target = result.timings if result.timings is not None else {}
+                        _add_timing(
+                            target, 'output_diagnostic_ctf_write_s',
+                            time.perf_counter() - output_started,
+                        )
+                        result.timings = target
+                if spectra_dir is not None and selected_filtered is not None:
+                    spectrum_name = record.ctf_path.stem + "_filtered_spectrum.mrc"
+                    spectrum_path = spectra_dir / spectrum_name
+                    output_started = time.perf_counter()
+                    with mrcfile.new(spectrum_path, overwrite=True) as output:
                         output.set_data(np.asarray(selected_filtered, dtype=np.float32))
                         output.voxel_size = selected_fitting_pixel
-                if tilt_debug_spectra:
-                    for stage_name, stage_array in tilt_debug_spectra.items():
-                        stage_path = debug_dir / f"{record.ctf_path.stem}_{stage_name}.mrc"
-                        with mrcfile.new(stage_path, overwrite=True) as output:
-                            output.set_data(np.asarray(stage_array, dtype=np.float32))
+                    if config.timing:
+                        target = result.timings if result.timings is not None else {}
+                        _add_timing(
+                            target, 'output_filtered_spectrum_write_s',
+                            time.perf_counter() - output_started,
+                        )
+                        result.timings = target
+                if config.debug:
+                    debug_json = debug_dir / f"{record.ctf_path.stem}_debug.json"
+                    _write_result_debug_json(debug_json, result)
+                    if selected_filtered is not None:
+                        debug_spectrum = debug_dir / f"{record.ctf_path.stem}_filtered_spectrum.mrc"
+                        with mrcfile.new(debug_spectrum, overwrite=True) as output:
+                            output.set_data(np.asarray(selected_filtered, dtype=np.float32))
                             output.voxel_size = selected_fitting_pixel
-            processed += 1
-            good = (
-                f"{result.thon_rings_good_fit_resolution_A:.2f} A"
-                if result.thon_rings_good_fit_resolution_A > 0.0
-                else "undetermined"
-            )
-            tilt_text = (
-                f", tilt={result.tilt_angle_deg:.2f} deg, axis={result.tilt_axis_deg:.2f} deg"
-                if result.tilt_fitted else ""
-            )
-            thickness_text = (
-                f", thickness={result.ice_thickness_A / 10.0:.1f} nm"
-                if result.ice_thickness_fitted else ""
-            )
-            if _print_progress:
-                print(
-                    f"  [{processed}/{total_images}] {Path(result.source_file).name}: "
-                    f"dfU={result.defocus1_A:.1f}, dfV={result.defocus2_A:.1f}, "
-                    f"angle={result.astigmatism_angle_deg:.2f}, "
-                    f"CC={result.score:.5f}, maxres={good}{tilt_text}{thickness_text}"
+                    if tilt_debug_spectra:
+                        for stage_name, stage_array in tilt_debug_spectra.items():
+                            stage_path = debug_dir / f"{record.ctf_path.stem}_{stage_name}.mrc"
+                            with mrcfile.new(stage_path, overwrite=True) as output:
+                                output.set_data(np.asarray(stage_array, dtype=np.float32))
+                                output.voxel_size = selected_fitting_pixel
+                results.append(result)
+                processed += 1
+                good = (
+                    f"{result.thon_rings_good_fit_resolution_A:.2f} A"
+                    if result.thon_rings_good_fit_resolution_A > 0.0
+                    else "undetermined"
                 )
-        if _write_aggregate_outputs:
-            checkpoint_started = time.perf_counter()
-            _write_relion_star(
-                output_path,
-                results,
-                config,
-                include_ctf_image=write_diagnostic_maps,
+                tilt_text = (
+                    f", tilt={result.tilt_angle_deg:.2f} deg, axis={result.tilt_axis_deg:.2f} deg"
+                    if result.tilt_fitted else ""
+                )
+                thickness_text = (
+                    f", thickness={result.ice_thickness_A / 10.0:.1f} nm"
+                    if result.ice_thickness_fitted else ""
+                )
+                if _print_progress:
+                    print(
+                        f"  [{processed}/{total_images}] {Path(result.source_file).name}: "
+                        f"dfU={result.defocus1_A:.1f}, dfV={result.defocus2_A:.1f}, "
+                        f"angle={result.astigmatism_angle_deg:.2f}, "
+                        f"CC={result.score:.5f}, maxres={good}{tilt_text}{thickness_text}"
+                    )
+            except Exception as exc:
+                if not continue_on_error:
+                    raise
+                print(f"ERROR: {record.source_file}: {exc}", file=sys.stderr)
+                continue
+            if _checkpoint_every and processed % _checkpoint_every == 0:
+                checkpoint()
+        if not _checkpoint_every:
+            checkpoint()
+
+    def checkpoint() -> None:
+        nonlocal last_written
+        if not _write_aggregate_outputs or last_written == len(results):
+            return
+        checkpoint_started = time.perf_counter()
+        _write_aggregate_tables(
+            layout, results, config, paths, include_ctf_image=write_diagnostic_maps
+        )
+        if config.timing:
+            _add_timing(
+                program_timings,
+                'output_checkpoint_tables_write_s',
+                time.perf_counter() - checkpoint_started,
             )
-            _write_extended_results_tsv(extended_tsv_path, results)
-            _write_ctffind_summary(ctffind_text_path, results, config, paths)
-            _write_avrot(avrot_path, results, config, paths)
-            if config.timing:
-                _add_timing(
-                    program_timings,
-                    'output_checkpoint_tables_write_s',
-                    time.perf_counter() - checkpoint_started,
-                )
-                program_timings['program_total_wall_s'] = float(
-                    time.perf_counter() - program_started
-                )
-                _write_timing_json(
-                    timing_path, results,
-                    program_timings=program_timings,
-                    config=config,
-                    resolved_device=estimator.device,
-                    diagnostic_output=write_diagnostic_maps,
-                )
+            program_timings['program_total_wall_s'] = float(
+                time.perf_counter() - program_started
+            )
+            _write_timing_json(
+                timing_path, results,
+                program_timings=program_timings,
+                config=config,
+                resolved_device=estimator.device,
+                diagnostic_output=write_diagnostic_maps,
+            )
+
+        last_written = len(results)
 
     def fit_pending(number: int) -> None:
-        nonlocal pending_records
+        nonlocal fit_index
         spectra, masked_spectra = pop_pending_spectra(number)
         batch_records = pending_records[:number]
         del pending_records[:number]
         if not batch_records:
             return
+        if _print_progress:
+            print(f"Fit [{fit_index + 1}-{fit_index + number}/{total_images}] batch={number}")
+        fit_index += number
         input_pixel = batch_records[0].pixel_size_A
         fitting_pixel = float(pending_key[1]) if pending_key is not None else input_pixel
         try:
@@ -9302,17 +9434,21 @@ def fit_mrc_files(
                 return_filtered_spectra=(spectra_dir is not None or config.debug),
                 return_diagnostic_maps=write_diagnostic_maps,
             )
-            write_fit_outputs(batch_records, batch_results, filtered, diagnostics)
-            return
         except Exception as exc:
-            if not continue_on_error or len(batch_records) == 1:
+            if not continue_on_error:
                 raise RuntimeError(
                     f"Fitting batch beginning with {batch_records[0].source_file}: {exc}"
                 ) from exc
+            if len(batch_records) == 1:
+                print(f"ERROR: {batch_records[0].source_file}: {exc}", file=sys.stderr)
+                return
             print(
                 f"WARNING: fitting batch failed ({exc}); retrying spectra individually",
                 file=sys.stderr,
             )
+        else:
+            write_fit_outputs(batch_records, batch_results, filtered, diagnostics)
+            return
 
         for i, record in enumerate(batch_records):
             try:
@@ -9328,9 +9464,10 @@ def fit_mrc_files(
                     return_filtered_spectra=(spectra_dir is not None or config.debug),
                     return_diagnostic_maps=write_diagnostic_maps,
                 )
-                write_fit_outputs([record], rr, ff, dd)
             except Exception as single_exc:
                 print(f"ERROR: {record.source_file}: {single_exc}", file=sys.stderr)
+            else:
+                write_fit_outputs([record], rr, ff, dd)
 
     def flush_all_pending() -> None:
         while pending_count > 0:
@@ -9361,7 +9498,12 @@ def fit_mrc_files(
         while pending_count >= config.fit_batch_size:
             fit_pending(config.fit_batch_size)
 
-    records = _iter_micrograph_records(paths, config, ctf_dir)
+    # Tilt keeps full-resolution arrays through the pending fit queue, so use
+    # pageable arrays there instead of locking an entire fit batch in RAM.
+    stage_device = estimator.device if estimator.device.type == "cuda" and not config.fit_tilt else None
+    records = _iter_micrograph_records(
+        paths, config, ctf_dir, stage_device=stage_device, continue_on_error=continue_on_error
+    )
     batches = _iter_compatible_batches(records, config.preprocess_batch_size)
     if estimator.device.type == "cuda" and len(paths) > config.preprocess_batch_size:
         batches = _prefetch_micrograph_batches(batches)
@@ -9379,7 +9521,23 @@ def fit_mrc_files(
             bundle = estimator.preprocess_bundle_batch(
                 [r.array for r in raw_batch],
                 pixel_size_A=raw_batch[0].pixel_size_A,
+                _staging=raw_batch[0].staging,
             )
+        except Exception as exc:
+            if not continue_on_error:
+                raise RuntimeError(
+                    f"Preprocessing batch beginning with {raw_batch[0].source_file}: {exc}"
+                ) from exc
+            if len(raw_batch) == 1:
+                print(f"ERROR: {raw_batch[0].source_file}: {exc}", file=sys.stderr)
+                preprocessed += 1
+                continue
+            print(
+                f"WARNING: preprocessing batch failed ({exc}); retrying images individually",
+                file=sys.stderr,
+            )
+        else:
+            raw_batch[0].staging = None
             attach_preprocess_timings(raw_batch, bundle.timings)
             enqueue_preprocessed(
                 raw_batch,
@@ -9394,35 +9552,31 @@ def fit_mrc_files(
                 for record in raw_batch:
                     record.array = None
             preprocessed += len(raw_batch)
-        except Exception as exc:
-            if not continue_on_error or len(raw_batch) == 1:
-                raise RuntimeError(
-                    f"Preprocessing batch beginning with {raw_batch[0].source_file}: {exc}"
-                ) from exc
-            print(
-                f"WARNING: preprocessing batch failed ({exc}); retrying images individually",
-                file=sys.stderr,
-            )
-            for record in raw_batch:
-                try:
-                    bundle = estimator.preprocess_bundle_batch(
-                        [record.array], pixel_size_A=record.pixel_size_A
-                    )
-                    attach_preprocess_timings([record], bundle.timings)
-                    enqueue_preprocessed(
-                        [record],
-                        bundle.filtered_unmasked,
-                        bundle.filtered_masked,
-                        bundle.fitting_pixel_size_A,
-                    )
-                except Exception as single_exc:
-                    print(f"ERROR: {record.source_file}: {single_exc}", file=sys.stderr)
-                finally:
-                    if not config.fit_tilt:
-                        record.array = None
-                    preprocessed += 1
+            continue
+
+        raw_batch[0].staging = None
+        for record in raw_batch:
+            try:
+                bundle = estimator.preprocess_bundle_batch(
+                    [record.array], pixel_size_A=record.pixel_size_A
+                )
+            except Exception as single_exc:
+                print(f"ERROR: {record.source_file}: {single_exc}", file=sys.stderr)
+            else:
+                attach_preprocess_timings([record], bundle.timings)
+                enqueue_preprocessed(
+                    [record],
+                    bundle.filtered_unmasked,
+                    bundle.filtered_masked,
+                    bundle.fitting_pixel_size_A,
+                )
+            finally:
+                if not config.fit_tilt:
+                    record.array = None
+                preprocessed += 1
 
     flush_all_pending()
+    checkpoint()
     if _write_aggregate_outputs and config.timing:
         program_timings['program_total_wall_s'] = float(
             time.perf_counter() - program_started
@@ -9435,6 +9589,8 @@ def fit_mrc_files(
             diagnostic_output=write_diagnostic_maps,
         )
     if _write_aggregate_outputs and _print_progress:
+        if len(results) < total_images:
+            print(f"Skipped {total_images - len(results)} failed micrograph(s)", file=sys.stderr)
         print(f"Wrote {len(results)} rows to {_relion_path(output_path)}")
         if write_diagnostic_maps:
             print(f"Wrote one .ctf MRC per micrograph under {_relion_path(ctf_dir)}")
@@ -9465,6 +9621,7 @@ class _MultiDeviceRunOptions:
     output_avrot: Optional[str]
     debug_output_dir: Optional[str]
     timing_json: Optional[str]
+    continue_on_error: bool
 
 
 @dataclass(frozen=True)
@@ -9545,7 +9702,20 @@ def _resolve_aggregate_output_layout(
     )
 
 
-def _write_aggregate_outputs(
+def _prepare_output_directories(
+    layout: _AggregateOutputLayout, config: CtffindConfig, write_tilt_png: bool
+) -> None:
+    layout.output_path.parent.mkdir(parents=True, exist_ok=True)
+    layout.ctf_dir.mkdir(parents=True, exist_ok=True)
+    if config.fit_tilt and write_tilt_png:
+        layout.tilt_png_dir.mkdir(parents=True, exist_ok=True)
+    if config.debug:
+        layout.debug_dir.mkdir(parents=True, exist_ok=True)
+    if layout.spectra_dir is not None:
+        layout.spectra_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_aggregate_tables(
     layout: _AggregateOutputLayout,
     results: Sequence[CtfFitResult],
     config: CtffindConfig,
@@ -9690,7 +9860,7 @@ def _multi_device_worker_loop(
     result_queue: Any,
     cpu_threads: int,
 ) -> None:
-    """Persistent spawn worker: one fixed device and one micrograph at a time."""
+    """Run full preprocessing and fitting batches on a fixed device."""
     try:
         os.environ["OMP_NUM_THREADS"] = str(max(1, cpu_threads))
         os.environ["MKL_NUM_THREADS"] = str(max(1, cpu_threads))
@@ -9729,15 +9899,12 @@ def _multi_device_worker_loop(
         )
         return
 
-    while True:
-        job = job_queue.get()
-        if job is None:
-            break
-        job_index, source_file = job
-        job_started = time.perf_counter()
+    def process_batch(first: int, sources: list[str]) -> None:
+        started = time.perf_counter()
+        size = len(sources)
         try:
             fitted = fit_mrc_files(
-                [source_file],
+                sources,
                 worker_config,
                 output_star=options.output_star,
                 ctf_output_dir=options.ctf_output_dir,
@@ -9757,45 +9924,53 @@ def _multi_device_worker_loop(
                 _paths_are_expanded=True,
                 _skip_header_validation=True,
             )
-            if len(fitted) != 1:
-                raise RuntimeError(
-                    f"Worker expected one result for {source_file}, got {len(fitted)}"
-                )
-            result = fitted[0]
-            job_wall = float(time.perf_counter() - job_started)
-            if worker_config.timing:
-                timing_values = dict(result.timings or {})
-                timing_values["multi_gpu_job_wall_s"] = job_wall
-                result.timings = timing_values
-            result_queue.put(
-                {
+            if len(fitted) != size or any(
+                result.source_file != source for result, source in zip(fitted, sources)
+            ):
+                raise RuntimeError("Batch result count or source order mismatch")
+        except Exception as exc:
+            failure = str(exc)
+            detail = traceback.format_exc()
+        else:
+            wall = time.perf_counter() - started
+            per_image = wall / size
+            for offset, result in enumerate(fitted):
+                if worker_config.timing:
+                    result.timings = dict(result.timings or {}, multi_gpu_job_wall_s=per_image)
+                result_queue.put({
                     "kind": "result",
-                    "worker_index": worker_index,
-                    "device": device_spec,
-                    "job_index": int(job_index),
-                    "source_file": source_file,
-                    "job_wall_s": job_wall,
-                    "result": dict(result.__dict__),
-                }
-            )
-        except BaseException as exc:
-            if estimator.device.type == "cuda":
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
-            result_queue.put(
-                {
-                    "kind": "error",
-                    "worker_index": worker_index,
-                    "device": device_spec,
-                    "job_index": int(job_index),
-                    "source_file": source_file,
-                    "job_wall_s": float(time.perf_counter() - job_started),
-                    "error": str(exc),
-                    "traceback": traceback.format_exc(),
-                }
-            )
+                    "worker_index": worker_index, "device": device_spec,
+                    "job_index": first + offset, "source_file": sources[offset],
+                    "batch_start": first, "batch_size": size, "batch_wall_s": wall,
+                    "job_wall_s": per_image, "result": vars(result),
+                })
+            return
+
+        # No result was published for this batch. Release the traceback and
+        # its device tensors before retrying, so good neighbours are retained.
+        if estimator.device.type == "cuda":
+            with torch.cuda.device(estimator.device):
+                torch.cuda.empty_cache()
+        if options.continue_on_error and size > 1:
+            print(f"WARNING: {device_spec} batch failed ({failure}); retrying individually",
+                  file=sys.stderr)
+            for offset, source in enumerate(sources):
+                process_batch(first + offset, [source])
+            return
+        result_queue.put({
+            "kind": "error",
+            "worker_index": worker_index, "device": device_spec,
+            "job_index": first, "source_file": sources[0], "batch_size": size,
+            "job_wall_s": time.perf_counter() - started,
+            "error": failure, "traceback": detail,
+        })
+
+    while True:
+        job = job_queue.get()
+        if job is None:
+            break
+        first, sources = job
+        process_batch(first, sources)
     result_queue.put(
         {
             "kind": "stopped",
@@ -9803,6 +9978,21 @@ def _multi_device_worker_loop(
             "device": device_spec,
         }
     )
+
+
+def _device_batches(paths: Sequence[str], workers: int, limit: int):
+    """Contiguous indexed chunks. Share a small input across all workers."""
+    count = len(paths)
+    if count < workers * limit:
+        width, extra = divmod(count, workers)
+        start = 0
+        for worker in range(workers):
+            stop = start + width + int(worker < extra)
+            yield start, list(paths[start:stop])
+            start = stop
+    else:
+        for start in range(0, count, limit):
+            yield start, list(paths[start:start + limit])
 
 
 def fit_mrc_files_multi_device(
@@ -9824,7 +10014,39 @@ def fit_mrc_files_multi_device(
     worker_cpu_threads: int = 0,
     checkpoint_every: int = 0,
 ) -> list[CtfFitResult]:
-    """Run one persistent process per device, one independent micrograph per worker."""
+    """Use the in-process pipeline for one device, or schedule batches across workers."""
+    if not devices:
+        raise ValueError("At least one multi-device worker is required")
+
+    if worker_cpu_threads < 0:
+        raise ValueError("--worker-cpu-threads must be >= 0")
+    if checkpoint_every < 0:
+        raise ValueError("--checkpoint-every must be >= 0")
+    if len(devices) == 1:
+        device = torch.device(devices[0])
+        print(f"Single-device batch mode on {device} (in process)")
+        previous_threads = torch.get_num_threads()
+        try:
+            if worker_cpu_threads:
+                torch.set_num_threads(worker_cpu_threads)
+            with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+                return fit_mrc_files(
+                    input_paths, replace(config, device=str(device)), output_star,
+                    ctf_output_dir=ctf_output_dir,
+                    save_filtered_spectra_dir=save_filtered_spectra_dir,
+                    write_diagnostic_maps=write_diagnostic_maps,
+                    continue_on_error=continue_on_error,
+                    tilt_png_output_dir=tilt_png_output_dir,
+                    write_tilt_png=write_tilt_png,
+                    extended_results_tsv=extended_results_tsv,
+                    output_ctffind=output_ctffind, output_avrot=output_avrot,
+                    debug_output_dir=debug_output_dir, timing_json=timing_json,
+                    _checkpoint_every=checkpoint_every,
+                )
+        finally:
+            if worker_cpu_threads:
+                torch.set_num_threads(previous_threads)
+
     program_started = time.perf_counter()
     program_timings: dict[str, float] = {}
     stage_started = time.perf_counter()
@@ -9839,9 +10061,6 @@ def fit_mrc_files_multi_device(
     program_timings["input_header_validation_s"] = float(
         time.perf_counter() - stage_started
     )
-    if not devices:
-        raise ValueError("At least one multi-device worker is required")
-
     layout = _resolve_aggregate_output_layout(
         output_star,
         ctf_output_dir,
@@ -9853,34 +10072,32 @@ def fit_mrc_files_multi_device(
         debug_output_dir,
         timing_json,
     )
-    layout.output_path.parent.mkdir(parents=True, exist_ok=True)
-    layout.ctf_dir.mkdir(parents=True, exist_ok=True)
-    if config.fit_tilt and write_tilt_png:
-        layout.tilt_png_dir.mkdir(parents=True, exist_ok=True)
-    if config.debug:
-        layout.debug_dir.mkdir(parents=True, exist_ok=True)
-    if layout.spectra_dir is not None:
-        layout.spectra_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_output_directories(layout, config, write_tilt_png)
     _validate_parallel_output_collisions(
         paths, layout, config, write_tilt_png=write_tilt_png
     )
 
     worker_count = min(len(devices), len(paths))
     worker_devices = list(devices[:worker_count])
-    if worker_cpu_threads < 0:
-        raise ValueError("--worker-cpu-threads must be >= 0")
     if worker_cpu_threads == 0:
         logical_cpus = max(1, int(os.cpu_count() or 1))
         worker_cpu_threads = max(1, min(4, logical_cpus // worker_count))
-    if checkpoint_every < 0:
-        raise ValueError("--checkpoint-every must be >= 0")
-    effective_checkpoint_every = (
-        checkpoint_every if checkpoint_every > 0 else max(1, worker_count)
-    )
-
+    # Tilt retains a full-resolution array per pending image. Limit each
+    # worker to one raw batch in that mode to bound aggregate host RAM.
+    limit = config.fit_batch_size
+    if config.fit_tilt:
+        limit = min(limit, config.preprocess_batch_size)
+    jobs = list(_device_batches(paths, worker_count, limit))
+    batch_limit = len(jobs[0][1])
+    effective_checkpoint_every = checkpoint_every or min(len(paths), batch_limit * worker_count)
     print(
         f"Multi-device mode: {worker_count} persistent worker(s), "
-        "one micrograph per worker at a time"
+        f"up to {batch_limit} micrographs per worker batch"
+    )
+    print(
+        f"Preprocessing batch size: {config.preprocess_batch_size}; "
+        f"fitting batch size: {config.fit_batch_size}; "
+        f"thickness refinement batch size: {config.thickness_refine_batch_size}"
     )
     print("Worker devices: " + ", ".join(worker_devices))
     print(
@@ -9902,6 +10119,7 @@ def fit_mrc_files_multi_device(
         output_avrot=str(layout.avrot_path),
         debug_output_dir=str(layout.debug_dir),
         timing_json=str(layout.timing_path),
+        continue_on_error=continue_on_error,
     )
 
     context = mp.get_context("spawn")
@@ -9909,36 +10127,12 @@ def fit_mrc_files_multi_device(
     result_queue = context.Queue()
     workers: list[mp.Process] = []
     scheduler_started = time.perf_counter()
-    for worker_index, device_spec in enumerate(worker_devices):
-        process = context.Process(
-            target=_multi_device_worker_loop,
-            args=(
-                worker_index,
-                device_spec,
-                config,
-                options,
-                job_queue,
-                result_queue,
-                worker_cpu_threads,
-            ),
-            name=f"ctffind5-{device_spec.replace(':', '-')}",
-        )
-        process.start()
-        workers.append(process)
-
-    for job_index, source_file in enumerate(paths):
-        job_queue.put((job_index, source_file))
-    for _ in workers:
-        job_queue.put(None)
-    program_timings["multi_gpu_scheduler_startup_and_enqueue_s"] = float(
-        time.perf_counter() - scheduler_started
-    )
-
     completed: dict[int, CtfFitResult] = {}
     assignments: list[dict[str, object]] = []
     errors: list[dict[str, object]] = []
     ready_workers: dict[int, dict[str, object]] = {}
     terminal_jobs = 0
+    reported: set[int] = set()
     last_checkpoint_count = 0
     checkpoint_total = 0.0
 
@@ -9976,7 +10170,9 @@ def fit_mrc_files_multi_device(
                     float(entry["busy_wall_s"]) / count if count else 0.0
                 )
         return {
-            "mode": "one_micrograph_per_device_worker",
+            "mode": "batched_device_workers",
+            "worker_batch_size": batch_limit,
+            "scheduled_batches": len(jobs),
             "worker_count": worker_count,
             "devices": worker_devices,
             "worker_cpu_threads": worker_cpu_threads,
@@ -9995,7 +10191,7 @@ def fit_mrc_files_multi_device(
             return
         results_now = ordered_results()
         checkpoint_started = time.perf_counter()
-        _write_aggregate_outputs(
+        _write_aggregate_tables(
             layout,
             results_now,
             config,
@@ -10024,20 +10220,41 @@ def fit_mrc_files_multi_device(
                     "worker_devices": worker_devices,
                     "worker_count": worker_count,
                     "worker_cpu_threads": worker_cpu_threads,
-                    "micrographs_per_worker_at_a_time": 1,
+                    "micrographs_per_worker_at_a_time": batch_limit,
                     "multi_gpu_timing_note": (
-                        "Per-stage totals sum work across concurrent workers and may "
+                        "Job wall times are amortized over each batch. Per-stage totals may "
                         "exceed elapsed program wall time."
                     ),
                 },
                 extra_payload={"multi_gpu_scheduler": scheduler_summary()},
             )
 
+    initialized: set[int] = set()
     try:
+        for worker_index, device_spec in enumerate(worker_devices):
+            process = context.Process(
+                target=_multi_device_worker_loop,
+                args=(
+                    worker_index,
+                    device_spec,
+                    config,
+                    options,
+                    job_queue,
+                    result_queue,
+                    worker_cpu_threads,
+                ),
+                name=f"ctffind5-{device_spec.replace(':', '-')}",
+            )
+            process.start()
+            workers.append(process)
+
         while terminal_jobs < len(paths):
             try:
                 message = result_queue.get(timeout=0.5)
             except queue.Empty:
+                if any(p.exitcode not in (None, 0) or (p.exitcode == 0 and i not in initialized)
+                       for i, p in enumerate(workers)):
+                    raise RuntimeError("A multi-device worker exited unexpectedly")
                 if not any(process.is_alive() for process in workers):
                     missing = len(paths) - terminal_jobs
                     raise RuntimeError(
@@ -10046,6 +10263,19 @@ def fit_mrc_files_multi_device(
                 continue
 
             kind = str(message.get("kind", ""))
+            if kind in {"ready", "fatal"}:
+                initialized.add(int(message["worker_index"]))
+                if len(initialized) == worker_count:
+                    active_count = len(ready_workers) + int(kind == "ready")
+                    if not active_count:
+                        raise RuntimeError(f"No worker initialized: {message.get('error')}")
+                    for job in jobs:
+                        job_queue.put(job)
+                    for _ in range(active_count):
+                        job_queue.put(None)
+                    program_timings["multi_gpu_scheduler_startup_and_enqueue_s"] = (
+                        time.perf_counter() - scheduler_started
+                    )
             if kind == "ready":
                 ready_workers[int(message["worker_index"])] = {
                     "worker_index": int(message["worker_index"]),
@@ -10077,6 +10307,10 @@ def fit_mrc_files_multi_device(
             terminal_jobs += 1
             job_index = int(message["job_index"])
             source_file = str(message["source_file"])
+            if (not 0 <= job_index < len(paths) or source_file != paths[job_index]
+                    or job_index in reported):
+                raise RuntimeError(f"Invalid or duplicate worker result for {source_file}")
+            reported.add(job_index)
             worker_index = int(message["worker_index"])
             device_spec = str(message["device"])
             job_wall = float(message.get("job_wall_s", 0.0))
@@ -10097,11 +10331,19 @@ def fit_mrc_files_multi_device(
                 if not continue_on_error:
                     detail = str(message.get("traceback", ""))
                     raise RuntimeError(
-                        f"{source_file} failed on {device_spec}: {error_entry['error']}\n{detail}"
+                        f"Batch beginning with {source_file} failed on {device_spec}: "
+                        f"{error_entry['error']}\n{detail}"
                     )
                 write_checkpoint()
                 continue
 
+            batch_start = int(message["batch_start"])
+            batch_size = int(message["batch_size"])
+            batch_wall = float(message["batch_wall_s"])
+            if job_index == batch_start:
+                print(f"Worker {worker_index} on {device_spec}: input "
+                      f"[{batch_start+1}-{batch_start+batch_size}/{len(paths)}] "
+                      f"batch={batch_size}, batch wall={batch_wall:.3f}s")
             result = CtfFitResult(**dict(message["result"]))
             completed[job_index] = result
             assignments.append(
@@ -10112,6 +10354,9 @@ def fit_mrc_files_multi_device(
                     "worker_index": worker_index,
                     "device": device_spec,
                     "job_wall_s": job_wall,
+                    "batch_start": batch_start,
+                    "batch_size": batch_size,
+                    "batch_wall_s": batch_wall,
                 }
             )
             good = (
@@ -10132,7 +10377,7 @@ def fit_mrc_files_multi_device(
                 f"on {device_spec}: dfU={result.defocus1_A:.1f}, "
                 f"dfV={result.defocus2_A:.1f}, angle={result.astigmatism_angle_deg:.2f}, "
                 f"CC={result.score:.5f}, maxres={good}{tilt_text}{thickness_text}, "
-                f"wall={job_wall:.3f}s"
+                f"amortized={job_wall:.3f}s"
             )
             write_checkpoint()
     except BaseException:
@@ -10141,6 +10386,8 @@ def fit_mrc_files_multi_device(
                 process.terminate()
         for process in workers:
             process.join(timeout=5.0)
+        # No reader may remain to drain queued batches after an abort.
+        job_queue.cancel_join_thread()
         if completed:
             write_checkpoint(force=True)
         try:
@@ -10169,7 +10416,7 @@ def fit_mrc_files_multi_device(
     program_timings["multi_gpu_compute_and_collect_s"] = float(
         time.perf_counter() - scheduler_started
     )
-    if len(completed) != last_checkpoint_count or not layout.output_path.exists():
+    if not completed or len(completed) != last_checkpoint_count or not layout.output_path.exists():
         write_checkpoint(force=True)
     program_timings["output_checkpoint_tables_write_s"] = float(checkpoint_total)
     program_timings["program_total_wall_s"] = float(
@@ -10191,9 +10438,9 @@ def fit_mrc_files_multi_device(
                 "worker_devices": worker_devices,
                 "worker_count": worker_count,
                 "worker_cpu_threads": worker_cpu_threads,
-                "micrographs_per_worker_at_a_time": 1,
+                "micrographs_per_worker_at_a_time": batch_limit,
                 "multi_gpu_timing_note": (
-                    "Per-stage totals sum work across concurrent workers and may "
+                    "Job wall times are amortized over each batch. Per-stage totals may "
                     "exceed elapsed program wall time."
                 ),
             },
@@ -10309,7 +10556,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Enable the internal multi-device scheduler, for example "
             "--devices cuda:0,cuda:1,cuda:2,cuda:3. Each persistent worker "
-            "uses one fixed device and processes one micrograph at a time."
+            "processes batches up to --fit-batch-size on one fixed device. "
+            "For tilt, worker batches are capped at --preprocess-batch-size. "
+            "A single listed device runs in process."
         ),
     )
     device_group.add_argument(
@@ -10317,21 +10566,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "CUDA shorthand for multi-GPU mode, for example --gpu-ids 0,1,2,3, "
             "--gpu-ids 0-3, or --gpu-ids all. IDs are logical after "
-            "CUDA_VISIBLE_DEVICES is applied."
+            "CUDA_VISIBLE_DEVICES is applied. One ID uses the same batch "
+            "pipeline as --device cuda:N."
         ),
     )
     parser.add_argument(
         "--worker-cpu-threads", type=int, default=0,
         help=(
-            "CPU threads assigned to each multi-device worker; 0 chooses an "
-            "automatic value capped at 4."
+            "CPU threads per device with --gpu-ids/--devices. Zero preserves the "
+            "single-process default or uses at most four threads per worker."
         ),
     )
     parser.add_argument(
         "--checkpoint-every", type=int, default=0, metavar="N",
         help=(
-            "In multi-device mode, rewrite aggregate STAR/TSV/avrot files after "
-            "every N completed micrographs; 0 uses one scheduler wave."
+            "With --devices or --gpu-ids, checkpoint every N successful "
+            "micrographs. Zero uses a fit batch or one worker wave."
         ),
     )
     parser.add_argument(
