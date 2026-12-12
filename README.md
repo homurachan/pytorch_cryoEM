@@ -30,6 +30,8 @@ Upload faster version of [ctffind4_pytorch](https://github.com/homurachan/pytorc
 
 The [unbend_pytorch_v2.py](https://github.com/homurachan/pytorch_cryoEM/blob/main/unbend_pytorch_v2.py) now supports EER format.
 
+The latest version speeds up by 3x. On an RTX 4090, it takes 13 seconds to process a super resolution tiff stack.
+
 ## Update 20261124
 
 Upload [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
