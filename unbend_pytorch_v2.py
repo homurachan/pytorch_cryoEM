@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-unbend_pytorch_v2_multi_gpu.py
+unbend_pytorch_v2_fast.py
 
 Standalone PyTorch reimplementation of the core motion-correction and
 patch-based distortion-correction path in unbend.cpp.
@@ -10,7 +10,12 @@ and Image::Distortion implementations, including explicit ghost-control
 boundaries, dose-coordinate temporal splines, continuous CC-map refinement,
 and cisTEM-style forward scan-line distortion resampling.
 
-This low-memory build keeps the algorithm unchanged while streaming the largest
+This build adds a read-only TIFF memory map, optional reuse of preprocessed
+CUDA TIFF frames at bin 1, and an optional CuPy/NVRTC implementation of the
+cisTEM forward warp. Use --no-reuse-frames for streaming and --no-cuda-warp
+for PyTorch-only warping. It does not change the orientation of any gain file.
+
+The low-memory path keeps the algorithm unchanged while streaming the largest
 FFT/correlation/shift operations in small frame batches.  Patch alignment and
 R1 patch_pix generation use the same source-stack order as unbend.cpp: raw
 frames are full-frame Fourier-shifted first and then Fourier-resampled to the
@@ -24,6 +29,7 @@ coefficients, and optimizes the R1 controls on those continuous CC surfaces.
 
 Dependencies:
     numpy
+    cupy             # optional fused CUDA scan-line interpolation
     torch
     mrcfile
     tifffile          # TIFF metadata and CPU decode fallback
@@ -78,7 +84,7 @@ import sys
 import time
 import traceback
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
@@ -485,8 +491,6 @@ def replace_outliers_with_local_mean(image: Tensor, sigma_threshold: float = 12.
     upper = mean + sigma_threshold * sigma
     lower = mean - sigma_threshold * sigma
     bad = (image > upper) | (image < lower)
-    if not bool(bad.any()):
-        return image
     return torch.where(bad, mean, image)
 
 
@@ -610,6 +614,7 @@ class MovieSource:
         self._tiff_decoder_requested = tiff_decoder
         self._tiff_backend = "cpu"
         self._nvimgcodec = None
+        self._nv_mapping = None
         self._nv_decoder = None
         self._nv_codestream = None
         self._nv_decode_params = None
@@ -829,7 +834,14 @@ class MovieSource:
                     max_num_cpu_threads=1,
                     backends=[gpu_only],
                 )
-            self._nv_codestream = nvimgcodec.CodeStream(self.filename)
+            # Avoid the per-strip file reads of the filename backend on
+            # multi-page LZW movies. The mapping is read-only and process-local.
+            try:
+                self._nv_mapping = np.memmap(self.filename, dtype=np.uint8, mode="r")
+                self._nv_codestream = nvimgcodec.CodeStream(self._nv_mapping)
+            except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+                self._nv_mapping = None
+                self._nv_codestream = nvimgcodec.CodeStream(self.filename)
             available_images = getattr(self._nv_codestream, "num_images", None)
             if available_images is not None and int(available_images) < self.n_frames:
                 raise RuntimeError(
@@ -884,6 +896,7 @@ class MovieSource:
         self._nv_codestream = None
         self._nv_decoder = None
         self._nvimgcodec = None
+        self._nv_mapping = None
         if self.device.type == "cuda":
             try:
                 torch.cuda.synchronize(self.device)
@@ -901,6 +914,7 @@ class MovieSource:
         self._nv_codestream = None
         self._nv_decoder = None
         self._nvimgcodec = None
+        self._nv_mapping = None
         if self._mrc is not None:
             self._mrc.close()
         if self._tiff is not None:
@@ -1022,6 +1036,11 @@ class MovieSource:
                     dtype=torch.float32,
                     memory_format=torch.contiguous_format,
                 )
+                # nvImageCodec owns the DLPack storage. Keep it alive until
+                # PyTorch's asynchronous conversion has finished on this stream.
+                if image.data_ptr() == raw_gpu.data_ptr():
+                    image = image.clone()
+                torch.cuda.current_stream(self.device).synchronize()
                 raw_gpu = None
             except Exception as exc:
                 # Drop the DLPack tensor before destroying the decoder. The
@@ -1147,6 +1166,7 @@ def build_patch_source_stack_from_raw(
     global_x_output_px: Tensor,
     global_y_output_px: Tensor,
     progress_every: int = 10,
+    raw_cache: Optional[Tensor] = None,
 ) -> Tensor:
     """Build the patch-source stack using unbend.cpp's raw-stack order.
 
@@ -1168,14 +1188,14 @@ def build_patch_source_stack_from_raw(
     )
     scale_x = movie.width / out_width
     scale_y = movie.height / out_height
+    # As in v2, scale in double precision before rounding to float32.
+    dx = (global_x_output_px.double() * scale_x).float()
+    dy = (global_y_output_px.double() * scale_y).float()
     for i in range(movie.n_frames):
-        raw = movie.frame(i, remove_mean=True)
-        shifted = phase_shift_stack(
-            raw,
-            torch.tensor([float(global_x_output_px[i].item()) * scale_x], dtype=torch.float32, device=movie.device),
-            torch.tensor([float(global_y_output_px[i].item()) * scale_y], dtype=torch.float32, device=movie.device),
-            batch_size=1,
-        )
+        raw = raw_cache[i] if raw_cache is not None else movie.frame(i, remove_mean=True)
+        shifted = phase_shift_stack(raw, dx[i:i+1], dy[i:i+1], batch_size=1)
+        if raw_cache is not None:
+            raw_cache[i].copy_(shifted)
         out = centered_fourier_resample(shifted, out_height, out_width)
         stack[i] = out - out.mean()
         if progress_every > 0 and ((i + 1) % progress_every == 0 or i + 1 == movie.n_frames):
@@ -1324,22 +1344,30 @@ def estimate_correlation_shifts(
     mask_central_cross: bool,
     vertical_half_width: int,
     horizontal_half_width: int,
+    plans: Optional[dict] = None,
+    need_peak: bool = True,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Return shifts to apply to targets so that they align to references."""
     n, height, width = targets.shape
+    key = (height, width, targets.device, unitless_bfactor, inner_radius,
+           outer_radius, mask_central_cross, vertical_half_width, horizontal_half_width)
+    plan = None if plans is None else plans.get(key)
+    if plan is None:
+        filt = bfactor_filter_rfft(height, width, unitless_bfactor, targets.device)
+        mask = (central_cross_mask_rfft(height, width, vertical_half_width,
+                                       horizontal_half_width, targets.device)
+                if mask_central_cross else None)
+        search_index = correlation_search_indices(height, width, inner_radius, outer_radius, targets.device)
+        if plans is not None:
+            plans[key] = (filt, mask, search_index)
+    else:
+        filt, mask, search_index = plan
     ref_fft = torch.fft.rfft2(references)
     target_fft = torch.fft.rfft2(targets)
-    ref_fft.mul_(bfactor_filter_rfft(height, width, unitless_bfactor, targets.device))
-    if mask_central_cross:
-        ref_fft.mul_(central_cross_mask_rfft(
-            height,
-            width,
-            vertical_half_width,
-            horizontal_half_width,
-            targets.device,
-        ))
+    ref_fft.mul_(filt)
+    if mask is not None:
+        ref_fft.mul_(mask)
     correlation = torch.fft.irfft2(ref_fft * torch.conj(target_fft), s=(height, width))
-    search_index = correlation_search_indices(height, width, inner_radius, outer_radius, targets.device)
     # Gather only legal search pixels instead of allocating a full masked copy.
     search_values = correlation.reshape(n, -1).index_select(1, search_index)
     flat_index = search_index[search_values.argmax(dim=1)]
@@ -1382,8 +1410,6 @@ def estimate_correlation_shifts(
 
     # Transcription of the original six-coefficient, nine-point formula.
     # Do not replace this with two independent 1-D parabolas or a generic fit.
-    c1 = (26.0*s00 - s01 + 2.0*s02 - s10 - 19.0*s11 - 7.0*s12
-          + 2.0*s20 - 7.0*s21 + 14.0*s22) / 9.0
     c2 = (8.0*s00 - 8.0*s01 + 5.0*s10 - 8.0*s11 + 3.0*s12
           + 2.0*s20 - 8.0*s21 + 6.0*s22) / -6.0
     c3 = (s00 - 2.0*s01 + s02 + s10 - 2.0*s11 + s12
@@ -1404,6 +1430,12 @@ def estimate_correlation_shifts(
     sub_x = sub_x.to(torch.float32)
     sub_y = sub_y.to(torch.float32)
 
+    signed_x = torch.where(px <= width // 2, px, px - width).to(torch.float32)
+    signed_y = torch.where(py <= height // 2, py, py - height).to(torch.float32)
+    if not need_peak:
+        return signed_x + sub_x, signed_y + sub_y, center
+    c1 = (26.0*s00 - s01 + 2.0*s02 - s10 - 19.0*s11 - 7.0*s12
+          + 2.0*s20 - 7.0*s21 + 14.0*s22) / 9.0
     # Match the original fitted peak value and its 15% fallback as well.
     # The alignment callers use only x/y, but the three-result API is retained.
     peak_value = (4.0*c1*c3*c6 - c1*c5.square() - c2.square()*c6
@@ -1413,9 +1445,6 @@ def estimate_correlation_shifts(
     value_discrepancy = torch.abs((peak_value - center64) / (peak_value + center64))
     peak_value = torch.where(degenerate | (value_discrepancy > 0.15), center64, peak_value)
     peak_value = peak_value.to(center.dtype)
-
-    signed_x = torch.where(px <= width // 2, px, px - width).to(torch.float32)
-    signed_y = torch.where(py <= height // 2, py, py - height).to(torch.float32)
     return signed_x + sub_x, signed_y + sub_y, peak_value
 
 def running_window_bounds(n: int, index: int, window: int) -> Tuple[int, int]:
@@ -1446,8 +1475,7 @@ def running_sum_for_indices(stack: Tensor, window: int, indices: Tensor) -> Tens
         return stack.index_select(0, indices.to(torch.long))
     n, height, width = stack.shape
     out = torch.empty((indices.numel(), height, width), dtype=stack.dtype, device=stack.device)
-    for row, idx_t in enumerate(indices.to(torch.long)):
-        idx = int(idx_t.item())
+    for row, idx in enumerate(indices.to(torch.long).tolist()):
         start, end = running_window_bounds(n, idx, window)
         acc = torch.zeros((height, width), dtype=stack.dtype, device=stack.device)
         for frame in range(start, end + 1):
@@ -1465,8 +1493,19 @@ def normalize_batch_size(batch_size: int, n_frames: int) -> int:
 
 
 def running_sum_chunk(stack: Tensor, window: int, start: int, end: int) -> Tensor:
-    indices = torch.arange(start, end, dtype=torch.long, device=stack.device)
-    return running_sum_for_indices(stack, window, indices)
+    if window <= 1 or start == end:
+        return stack[start:end]  # read-only during correlation
+    n = stack.shape[0]
+    lo, right = running_window_bounds(n, start, window)
+    hi, _ = running_window_bounds(n, end - 1, window)
+    # Across frames, not across summands: preserve the float32 addition order.
+    sums = stack.new_zeros((hi - lo + 1, *stack.shape[1:]))
+    for k in range(right - lo + 1):
+        sums.add_(stack[lo + k:hi + k + 1])
+    if hi - lo + 1 == end - start:
+        return sums
+    first = torch.arange(start, end, device=stack.device) - odd_at_least(window, 3) // 2
+    return sums.index_select(0, first.clamp_(lo, hi) - lo)
 
 
 def running_sum_indices(stack: Tensor, window: int, indices: Tensor) -> Tensor:
@@ -1498,22 +1537,27 @@ def savitzky_golay_linear(values: Tensor, window: int) -> Tensor:
     indices = torch.arange(n, dtype=torch.float64, device=values.device)
     y64 = values.to(torch.float64)
 
-    # Fit every complete interior window before either endpoint is touched.
-    for i in range(half, n - half):
-        start = i - half
-        end = i + half + 1
-        x = indices[start:end] - float(i)
-        design = torch.stack((torch.ones_like(x), x), dim=1)
-        coeff = torch.linalg.lstsq(design, y64[start:end, None]).solution[:, 0]
-        out[i] = coeff[0].to(values.dtype)
+    # All full windows have the same centered design. Solve multi-RHS systems
+    # on CUDA, retaining float64 fits and the ordered, rounded end fits.
+    x = indices[:window] - float(half)
+    design = torch.stack((torch.ones_like(x), x), dim=1)
+    if values.is_cuda:
+        rhs = y64.unfold(0, window, 1).T.contiguous()
+        # Larger RHS counts can select a different cuSOLVER path. Use small
+        # blocks to match the scalar fits' rounding on CUDA 12 / PyTorch 2.10.
+        for j in range(0, rhs.shape[1], 32):
+            block = rhs[:, j:j+32].contiguous()
+            out[half+j:half+j+block.size(1)] = torch.linalg.lstsq(design, block).solution[0].to(values.dtype)
+    else:
+        for i in range(half, n - half):
+            coeff = torch.linalg.lstsq(design, y64[i-half:i+half+1, None]).solution[:, 0]
+            out[i] = coeff[0].to(values.dtype)
 
     # Left end: original values outside the fitted interior, already-smoothed
     # values inside it. The right-end condition matters for short curves.
     left_y = y64[:window].clone()
     interior_end = min(window, n - half)
     left_y[half:interior_end] = out[half:interior_end].to(torch.float64)
-    x = indices[:window] - float(half)
-    design = torch.stack((torch.ones_like(x), x), dim=1)
     coeff = torch.linalg.lstsq(design, left_y[:, None]).solution[:, 0]
     out[:half] = (design[:half] @ coeff).to(values.dtype)
 
@@ -1523,8 +1567,6 @@ def savitzky_golay_linear(values: Tensor, window: int) -> Tensor:
     end_start = n - window
     right_y = y64[end_start:].clone()
     right_y[: half + 1] = out[end_start : n - half].to(torch.float64)
-    x = indices[end_start:] - float(end_start + half)
-    design = torch.stack((torch.ones_like(x), x), dim=1)
     coeff = torch.linalg.lstsq(design, right_y[:, None]).solution[:, 0]
     out[n - half :] = (design[half + 1 :] @ coeff).to(values.dtype)
     return out
@@ -1556,6 +1598,9 @@ class AlignmentOptions:
     horizontal_mask_size: int
     verbose: bool = True
     batch_size: int = 1
+    # One options object per alignment pass, shared across its patches. Keep
+    # no global GPU tensors between movies. Keys include all filter settings.
+    plans: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
 
 def _estimate_alignment_shifts_for_indices(
@@ -1576,6 +1621,7 @@ def _estimate_alignment_shifts_for_indices(
         options.mask_central_cross,
         options.vertical_mask_size,
         options.horizontal_mask_size,
+        plans=options.plans, need_peak=False,
     )
     del target, references
     return sx, sy
@@ -1586,6 +1632,7 @@ def iterative_align(
     options: AlignmentOptions,
     initial_x: Optional[Tensor] = None,
     initial_y: Optional[Tensor] = None,
+    *, need_aligned: bool = True,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     n = stack.shape[0]
     total_x = torch.zeros(n, dtype=torch.float32, device=stack.device) if initial_x is None else initial_x.clone()
@@ -1611,11 +1658,11 @@ def iterative_align(
                 options.mask_central_cross,
                 options.vertical_mask_size,
                 options.horizontal_mask_size,
+                plans=options.plans, need_peak=False,
             )
             current_x[start:end] = sx
             current_y[start:end] = sy
             del target_chunk, ref_chunk, sx, sy
-        del reference_sum
 
         absolute_x = total_x + current_x
         absolute_y = total_y + current_y
@@ -1637,7 +1684,6 @@ def iterative_align(
             smooth_y = savitzky_golay_linear(absolute_y, options.savitzky_golay_window) - total_y
             outliers = robust_outlier_mask(absolute_x, absolute_y, smooth_x, smooth_y)
             if bool(outliers.any()):
-                reference_sum = stack.sum(dim=0, keepdim=True)
                 idx = torch.nonzero(outliers, as_tuple=False)[:, 0]
                 # B -> 2B: re-estimate only the first outlier set, without
                 # applying shifts or changing the reference stack in between.
@@ -1668,13 +1714,15 @@ def iterative_align(
                     current_x[target_idx] = rx
                     current_y[target_idx] = ry
                     del rx, ry
-                del reference_sum
+        del reference_sum
 
         current_x = current_x - current_x[middle]
         current_y = current_y - current_y[middle]
         magnitude = torch.sqrt(current_x.square() + current_y.square())
         max_shift = float(magnitude.max().item())
-        phase_shift_stack_inplace(stack, current_x, current_y, batch_size=batch_size)
+        # When only the trajectory is consumed, the last image update is dead.
+        if need_aligned or (iteration < options.max_iterations and not (max_shift <= options.convergence_threshold)):
+            phase_shift_stack_inplace(stack, current_x, current_y, batch_size=batch_size)
         total_x += current_x
         total_y += current_y
 
@@ -1683,6 +1731,7 @@ def iterative_align(
         if max_shift <= options.convergence_threshold:
             break
     return stack, total_x, total_y
+
 
 def choose_prebin(output_pixel_size: float) -> int:
     return max(1, round_nearest(5.0 / output_pixel_size))
@@ -1703,6 +1752,7 @@ def global_align(
     vertical_mask_size: int,
     horizontal_mask_size: int,
     batch_size: int = 1,
+    *, need_aligned: bool = True,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     n, out_h, out_w = output_stack.shape
     batch_size = normalize_batch_size(batch_size, n)
@@ -1761,7 +1811,7 @@ def global_align(
         batch_size=batch_size,
     )
     log("  main full-frame refinement")
-    working, sx, sy = iterative_align(working, main, sx, sy)
+    working, sx, sy = iterative_align(working, main, sx, sy, need_aligned=same_scale_alignment and need_aligned)
 
     scale_x = out_w / pre_w
     scale_y = out_h / pre_h
@@ -1794,7 +1844,7 @@ def global_align(
         )
         log("  final output-scale refinement")
         aligned_output, sx_out, sy_out = iterative_align(
-            aligned_output, final_opts, sx_out, sy_out
+            aligned_output, final_opts, sx_out, sy_out, need_aligned=need_aligned
         )
     return aligned_output, sx_out, sy_out
 
@@ -1850,6 +1900,7 @@ def extract_patch(
     center_y: float,
     size: int,
     mean_padding: bool,
+    frame_means: Optional[Tensor] = None,
 ) -> Tensor:
     """Clip a square patch, using per-frame mean padding as in cisTEM ClipInto."""
     if stack.ndim != 3:
@@ -1865,8 +1916,10 @@ def extract_patch(
     x0c, x1c = max(0, x0), min(width, x1)
     y0c, y1c = max(0, y0), min(height, y1)
 
+    if (x0, y0, x1, y1) == (x0c, y0c, x1c, y1c):
+        return stack[:, y0:y1, x0:x1].clone(memory_format=torch.contiguous_format)
     if mean_padding:
-        fill = stack.mean(dim=(-2, -1), keepdim=True)
+        fill = frame_means if frame_means is not None else stack.mean(dim=(-2, -1), keepdim=True)
         patch = fill.expand(n, size, size).clone()
     else:
         patch = torch.zeros((n, size, size), dtype=stack.dtype, device=stack.device)
@@ -1911,10 +1964,11 @@ def align_patches(
         batch_size=96,
     )
 
+    frame_means = stack.mean(dim=(-2, -1), keepdim=True)
     for p, (cx, cy) in enumerate(centers):
-        patch = extract_patch(stack, float(cx), float(cy), patch_size, mean_padding=True)
-        patch = patch - patch.mean(dim=(-2, -1), keepdim=True)
-        _, sx, sy = iterative_align(patch, options)
+        patch = extract_patch(stack, float(cx), float(cy), patch_size, mean_padding=True, frame_means=frame_means)
+        patch.sub_(patch.mean(dim=(-2, -1), keepdim=True))
+        _, sx, sy = iterative_align(patch, options, need_aligned=False)
         all_x[:, p] = sx
         all_y[:, p] = sy
         if (p + 1) % max(1, min(24, n_patches)) == 0 or p + 1 == n_patches:
@@ -2147,11 +2201,14 @@ def _spatial_internal_basis(
     ny: int,
     knot_dx: float,
     knot_dy: float,
+    ghost_map: Optional[Tensor] = None,
 ) -> Tensor:
     bx = _extended_cubic_basis(x, nx, knot_dx)
     by = _extended_cubic_basis(y, ny, knot_dy)
     ghost_basis = torch.einsum("ni,nj->nij", by, bx).reshape(x.numel(), -1)
-    return ghost_basis @ _spatial_ghost_map(ny, nx, x.device, ghost_basis.dtype)
+    if ghost_map is None:
+        ghost_map = _spatial_ghost_map(ny, nx, x.device, ghost_basis.dtype)
+    return ghost_basis @ ghost_map
 
 
 def _extend_spatial_controls(control: Tensor) -> Tensor:
@@ -2198,13 +2255,21 @@ class SplineMotionModel(MotionModel):
         dtype = frame_index.dtype if frame_index.dtype in (torch.float32, torch.float64) else torch.float32
         return (frame_index.to(dtype) + 1.0) * float(self.exposure_per_frame)
 
-    def design_matrix(self, x: Tensor, y: Tensor, t: Tensor) -> Tensor:
-        bt = _internal_cubic_basis(self._time_coordinates(t), self.nz, self.knot_dose)
-        bs = _spatial_internal_basis(x.to(torch.float64), y.to(torch.float64), self.nx, self.ny, self.knot_dx, self.knot_dy)
+    def design_matrix(
+        self, x: Tensor, y: Tensor, t: Tensor,
+        *, temporal_basis: Optional[Tensor] = None, ghost_map: Optional[Tensor] = None,
+    ) -> Tensor:
+        bt = temporal_basis
+        if bt is None:
+            bt = _internal_cubic_basis(self._time_coordinates(t), self.nz, self.knot_dose)
+        bs = _spatial_internal_basis(x.to(torch.float64), y.to(torch.float64),
+                                     self.nx, self.ny, self.knot_dx, self.knot_dy, ghost_map)
         return torch.einsum("nz,np->nzp", bt, bs).reshape(x.numel(), -1)
 
     def evaluate_points(self, x: Tensor, y: Tensor, t: Tensor) -> Tuple[Tensor, Tensor]:
-        design = self.design_matrix(x, y, t)
+        return self._evaluate_design(self.design_matrix(x, y, t))
+
+    def _evaluate_design(self, design: Tensor) -> Tuple[Tensor, Tensor]:
         cx = self.control_x.reshape(-1).to(device=design.device, dtype=design.dtype)
         cy = self.control_y.reshape(-1).to(device=design.device, dtype=design.dtype)
         return (design @ cx).to(torch.float32), (design @ cy).to(torch.float32)
@@ -2347,14 +2412,14 @@ def fit_spline_motion(
 
 def _build_cc_phi(m: int, n: int, device: torch.device, dtype: torch.dtype) -> Tensor:
     total = (m + 2) * (n + 2)
+    target_device, device = device, torch.device("cpu")
     phi = torch.zeros((total, total), dtype=dtype, device=device)
-    for j in range(m):
-        for i in range(n):
-            row = i + j * n
-            for dj, wy in enumerate((1.0, 4.0, 1.0)):
-                for di, wx in enumerate((1.0, 4.0, 1.0)):
-                    col = i + di + (j + dj) * (n + 2)
-                    phi[row, col] = wy * wx
+    # Build the nine nonzero diagonals on the host in nine assignments.
+    row = torch.arange(n*m)
+    base = row + 2 * (row // n)
+    for dj, wy in enumerate((1.0, 4.0, 1.0)):
+        for di, wx in enumerate((1.0, 4.0, 1.0)):
+            phi[row, base + di + dj*(n+2)] = wy*wx
     # The original loops are square-map specific; CC maps are fixed square maps.
     for i in range(m):
         row = n * m + i
@@ -2379,7 +2444,7 @@ def _build_cc_phi(m: int, n: int, device: torch.device, dtype: torch.dtype) -> T
     phi[r + 1, n + 1] = 1.0; phi[r + 1, 2 * (n + 2) - 2] = -2.0; phi[r + 1, 3 * (n + 2) - 3] = 1.0
     phi[r + 2, total - (n + 2)] = 1.0; phi[r + 2, total - 2 * (n + 2) + 1] = -2.0; phi[r + 2, total - 3 * (n + 2) + 2] = 1.0
     phi[r + 3, total - 2 * (n + 2) - 3] = 1.0; phi[r + 3, total - (n + 2) - 2] = -2.0; phi[r + 3, total - 1] = 1.0
-    return phi
+    return phi.to(target_device)
 
 
 def cc_maps_to_bicubic_coefficients(cc_maps: Tensor) -> Tensor:
@@ -2451,20 +2516,30 @@ def generate_residual_cc_coefficients(
         raise ValueError("CC map size must be an even integer >= 4")
     n_frames = aligned_stack.shape[0]
     frame_idx = torch.arange(n_frames, dtype=torch.float32, device=aligned_stack.device)
+    # Keep the original per-patch GEMV shape. Combining all patches into
+    # one GEMV can change the float32 shifts on short or small movies.
+    bt = _internal_cubic_basis(initial_model._time_coordinates(frame_idx),
+                               initial_model.nz, initial_model.knot_dose)
+    ghost = _spatial_ghost_map(initial_model.ny, initial_model.nx, aligned_stack.device, torch.float64)
     cc_patch_major = []
     filt = bfactor_filter_rfft(patch_size, patch_size, unitless_bfactor, aligned_stack.device)
-    y0 = patch_size // 2 - cc_size // 2
-    x0 = patch_size // 2 - cc_size // 2
+    if patch_size < cc_size:
+        raise ValueError("R1 refinement requires a patch at least as large as the CC map")
+    center = torch.arange(-cc_size // 2, cc_size // 2, device=aligned_stack.device) % patch_size
     for p, (cx, cy) in enumerate(centers):
         # patch_pix uses zero padding, not mean padding.  In C++ the cropped
         # patch is FFT'd and ZeroCentralPixel() is called before R0 PhaseShift.
         patch = extract_patch(aligned_stack, float(cx), float(cy), patch_size, mean_padding=False)
-        patch = patch - patch.mean(dim=(-2, -1), keepdim=True)
+        patch.sub_(patch.mean(dim=(-2, -1), keepdim=True))
 
         px = torch.full_like(frame_idx, float(cx))
         py = torch.full_like(frame_idx, float(cy))
-        r0x, r0y = initial_model.evaluate_points(px, py, frame_idx)
-        r0_patch = phase_shift_stack(patch, r0x, r0y, batch_size=batch_size)
+        design = initial_model.design_matrix(px, py, frame_idx, temporal_basis=bt, ghost_map=ghost)
+        r0x, r0y = initial_model._evaluate_design(design)
+        del design
+        # R0 alignment already processes up to 96 frames per patch at once.
+        chunk = min(96, n_frames) if patch.is_cuda and patch_size == 512 else batch_size
+        r0_patch = phase_shift_stack_inplace(patch, r0x, r0y, batch_size=chunk)
         del patch
 
         # ApplyBFactor to every R0-shifted patch first, then form the
@@ -2474,8 +2549,8 @@ def generate_residual_cc_coefficients(
         frame_fft = frame_fft * filt
         reference_fft = frame_fft.sum(dim=0, keepdim=True) - frame_fft
         cc = torch.fft.irfft2(reference_fft * torch.conj(frame_fft), s=(patch_size, patch_size))
-        cc = torch.fft.fftshift(cc, dim=(-2, -1))
-        cc_patch_major.append(cc[:, y0 : y0 + cc_size, x0 : x0 + cc_size].contiguous())
+        # Read only the centered CC window in native FFT order.
+        cc_patch_major.append(cc[:, center[:, None], center[None, :]])
         del r0_patch, frame_fft, reference_fft, cc
 
         if (p + 1) % max(1, min(8, len(centers))) == 0 or p + 1 == len(centers):
@@ -2670,9 +2745,171 @@ def _batched_monotonic_interp(abscissa: Tensor, ordinates: Tensor, target_count:
     return z0 + alpha * (z1 - z0), valid
 
 
+# Optional CUDA fast path for cisTEM scan-line interpolation. CuPy only
+# compiles and launches the kernels. PyTorch owns all memory and the stream.
+_USE_CUDA_WARP = True
+_WARP_KERNELS = {}
+_WARP_CUDA = r"""
+// The map is monotone and usually close to the identity. Try a local
+// estimate, but accept the bracket only if it is the exact lower_bound.
+__device__ __forceinline__ int find_hi(const float* coord, int stride,
+                                      int first, int last, int target) {
+    int k = min(max(target, first), last);
+    int p = __float2int_ru(float(k) + (float(target) - coord[k * stride]));
+    p = min(max(p, first + 1), last);
+    if (coord[(p - 1) * stride] < target && coord[p * stride] >= target)
+        return p;
+    int l = first + 1, r = last;
+    while (l < r) {
+        int mid = l + ((r - l) >> 1);
+        if (coord[mid * stride] < target) l = mid + 1;
+        else r = mid;
+    }
+    return l;
+}
+
+__device__ __forceinline__ float fraction(float t, float a, float b) {
+    float d = b - a;
+    return fabsf(d) > 1.e-12f ? (t - a) / d : 0.f;
+}
+
+extern "C" __global__ void scan_x(
+    const float* image, const float* map_x, const float* map_y,
+    const float* fill, float* temp, float* mapped_y, int* bad, int h, int w) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (c >= w || r >= h) return;
+    int i = r*w + c;
+    const float* x = map_x + r*w;
+    if (!isfinite(image[i]) || !isfinite(x[c]) || !isfinite(map_y[i]) || (c && x[c] <= x[c-1]))
+        atomicExch(bad, 1);
+    int hi = find_hi(x, 1, 0, w - 1, c);
+    float a = fraction(float(c), x[hi-1], x[hi]);
+    int j = r*w + hi;
+    bool valid = (c >= x[0] && c <= x[w-1]);
+    temp[i] = valid ? image[j-1] + a * (image[j] - image[j-1]) : *fill;
+    // Preserve extrapolated Y coordinates even for invalid pixels inside
+    // a column's valid span, as in the original two-pass algorithm.
+    mapped_y[i] = map_y[j-1] + a * (map_y[j] - map_y[j-1]);
+}
+
+// One warp per column computes first/last valid rows. A single valid row
+// and an empty column both fail the last > first test in scan_y.
+extern "C" __global__ void find_spans(const float2* edges, int2* spans, int h, int w) {
+    int c = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (c >= w) return;
+    int lane = threadIdx.x % 32, first = h, last = -1;
+    for (int r = lane; r < h; r += 32) {
+        float2 e = edges[r];
+        if (c >= e.x && c <= e.y) {
+            first = min(first, r);
+            last = r;
+        }
+    }
+    for (int d = 16; d > 0; d /= 2) {
+        first = min(first, __shfl_down_sync(0xffffffff, first, d));
+        last = max(last, __shfl_down_sync(0xffffffff, last, d));
+    }
+    if (lane == 0) spans[c] = make_int2(first, last);
+}
+
+extern "C" __global__ void scan_y(
+    const float* temp, const float* mapped_y, const int2* spans,
+    const float* fill, float* out, int* bad, int h, int w) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (c >= w || r >= h) return;
+    int i = r*w + c;
+    int first = spans[c].x, last = spans[c].y;
+    if (last <= first) { out[i] = *fill; return; }
+    const float* y = mapped_y + c;
+    if (r >= first && r <= last &&
+        (!isfinite(y[r*w]) || (r > first && y[r*w] <= y[(r-1)*w])))
+        atomicExch(bad, 1);
+    float y0 = y[first*w], y1 = y[last*w];
+    if (r < y0 || r > y1) { out[i] = *fill; return; }
+    // At equality torch.searchsorted(right=False) may select the last
+    // virtual padded row. Its interpolation is significant for rounding.
+    if (first > 0 && r == y0) {
+        float span = 4.f * max(h, w) + 1.f;
+        float a = fraction(float(r), y0 - span, y0);
+        out[i] = *fill + a * (temp[first*w+c] - *fill);
+        return;
+    }
+    int hi = find_hi(y, w, first, last, r);
+    int j = hi*w + c;
+    float a = fraction(float(r), y[(hi-1)*w], y[hi*w]);
+    out[i] = temp[j-w] + a * (temp[j] - temp[j-w]);
+}
+"""
+
+
+def _try_cuda_distort(frame: Tensor, shifted_map_x: Tensor, shifted_map_y: Tensor) -> Optional[Tensor]:
+    """Return None to delegate unsupported or folded fields to the PyTorch path."""
+    if frame.ndim != 2 or not frame.is_cuda:
+        return None
+    h, w = frame.shape
+    if min(h, w) < 2 or max(h, w) >= (1 << 24) or h * w > 0x7fffffff:
+        return None
+    for t in (frame, shifted_map_x, shifted_map_y):
+        if t.shape != frame.shape or t.dtype != torch.float32 or t.device != frame.device:
+            return None
+        if t.requires_grad and torch.is_grad_enabled():
+            return None
+    device_id = frame.device.index
+    if device_id in _WARP_KERNELS and _WARP_KERNELS[device_id] is None:
+        return None
+    try:
+        import cupy as cp
+        with torch.cuda.device(frame.device), cp.cuda.Device(device_id):
+            if device_id not in _WARP_KERNELS:
+                # CuPy RawModule forces -ftz=true. Compile directly with
+                # NVRTC so even subnormal values follow PyTorch arithmetic.
+                binary, _ = cp.cuda.compiler.compile_using_nvrtc(
+                    _WARP_CUDA,
+                    options=("--fmad=false", "--prec-div=true", "--ftz=false"),
+                )
+                module = cp.cuda.function.Module()
+                module.load(binary)
+                _WARP_KERNELS[device_id] = tuple(
+                    module.get_function(name) for name in ("scan_x", "find_spans", "scan_y")
+                )
+                log(f"Using CuPy CUDA scan-line interpolation on {frame.device}")
+            scan_x, find_spans, scan_y = _WARP_KERNELS[device_id]
+            stream = cp.cuda.ExternalStream(torch.cuda.current_stream(frame.device).cuda_stream)
+            frame = frame.resolve_neg().contiguous()
+            mx = shifted_map_x.resolve_neg().contiguous()
+            my = shifted_map_y.resolve_neg().contiguous()
+            fill = edge_mean(frame)
+            edges = mx[:, ::w - 1].clone(memory_format=torch.contiguous_format)
+            spans = torch.empty((w, 2), device=frame.device, dtype=torch.int32)
+            temp, mapped_y, out = (torch.empty_like(frame) for _ in range(3))
+            bad = torch.zeros((), dtype=torch.int32, device=frame.device)
+            size = (np.int32(h), np.int32(w))
+            grid = ((w + 63) // 64, (h + 3) // 4)
+            block = (64, 4)
+
+            def args(*tensors):
+                return tuple(np.uint64(t.data_ptr()) for t in tensors) + size
+
+            scan_x(grid, block, args(frame, mx, my, fill, temp, mapped_y, bad), stream=stream)
+            find_spans(((w + 7) // 8,), (256,), args(edges, spans), stream=stream)
+            scan_y(grid, block, args(temp, mapped_y, spans, fill, out, bad), stream=stream)
+            return None if bad.item() else out
+    except Exception as exc:
+        _WARP_KERNELS[device_id] = None
+        log(f"CuPy scan-line interpolation unavailable on {frame.device}, using PyTorch: {exc}")
+        return None
+
+
+
 def cistem_forward_distort(frame: Tensor, shifted_map_x: Tensor, shifted_map_y: Tensor) -> Tensor:
     """GPU port of Image::Distortion's X-then-Y forward scan-line interpolation."""
     height, width = frame.shape
+    if _USE_CUDA_WARP and frame.is_cuda:
+        result = _try_cuda_distort(frame, shifted_map_x, shifted_map_y)
+        if result is not None:
+            return result
     if bool(((shifted_map_x[:, 1:] - shifted_map_x[:, :-1]) <= 0).any()):
         log("WARNING: non-monotonic X deformation; falling back to inverse warping")
         yy, xx = torch.meshgrid(torch.arange(height, device=frame.device), torch.arange(width, device=frame.device), indexing="ij")
@@ -2796,11 +3033,10 @@ def voltage_scale(voltage_kv: float) -> float:
     raise ValueError("cisTEM dose weighting supports 100, 200, or 300 kV")
 
 
-def dose_filter_rfft(
+def _critical_dose_rfft(
     height: int,
     width: int,
     pixel_size: float,
-    dose_finish: float,
     voltage_kv: float,
     device: torch.device,
 ) -> Tensor:
@@ -2813,6 +3049,15 @@ def dose_filter_rfft(
         0.24499 * spatial_frequency[nonzero].pow(-1.6649) + 2.8141
     ) * scale
     critical[~nonzero] = torch.inf
+    return critical
+
+
+def dose_filter_rfft(
+    height: int, width: int, pixel_size: float, dose_finish: float,
+    voltage_kv: float, device: torch.device, *, critical: Optional[Tensor] = None,
+) -> Tensor:
+    if critical is None:
+        critical = _critical_dose_rfft(height, width, pixel_size, voltage_kv, device)
     filt = torch.exp(-0.5 * dose_finish / critical)
     filt[0, 0] = 1.0
     return filt
@@ -2836,8 +3081,7 @@ def write_mrc_image(filename: str, image: np.ndarray, pixel_size: float) -> None
     path.parent.mkdir(parents=True, exist_ok=True)
     with mrcfile.new(str(path), overwrite=True) as mrc:
         mrc.set_data(np.asarray(image, dtype=np.float32))
-        mrc.voxel_size = pixel_size
-        mrc.update_header_stats()
+        mrc.voxel_size = pixel_size  # set_data() has already updated statistics.
 
 def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
     checksum = binascii.crc32(chunk_type)
@@ -3006,6 +3250,7 @@ def final_sum_and_optional_frames(
     warp_domain: str,
     warp_mode: str,
     aligned_frames_filename: Optional[str],
+    shifted_raw_cache: Optional[Tensor] = None,
 ) -> Tensor:
     writer = None
     if aligned_frames_filename:
@@ -3027,7 +3272,12 @@ def final_sum_and_optional_frames(
     )
 
     try:
+        critical = (_critical_dose_rfft(output_height, output_width, output_pixel_size,
+                                        voltage_kv, movie.device)
+                    if dose_filter_enabled else None)
         for i in range(movie.n_frames):
+            if writer is None and not first_frame <= i + 1 <= last_frame:
+                continue
             if local_model is None:
                 if globally_aligned_output is None:
                     raise RuntimeError("globally_aligned_output is required when no local model is used")
@@ -3038,6 +3288,13 @@ def final_sum_and_optional_frames(
                 corrected = warp_output_frame_with_local_motion(
                     globally_aligned_output[i], local_model, i, warp_mode
                 )
+            elif shifted_raw_cache is not None:
+                # This path is enabled only at bin 1. The cached frame still
+                # includes its DC term; remove it only AFTER the local warp.
+                corrected = warp_output_frame_with_local_motion(
+                    shifted_raw_cache[i], local_model, i, warp_mode
+                )
+                corrected = corrected - corrected.mean()
             else:
                 raw = movie.frame(i, remove_mean=True)
                 warped_raw = warp_frame_with_motion(
@@ -3063,14 +3320,15 @@ def final_sum_and_optional_frames(
                     output_pixel_size,
                     finish_dose,
                     voltage_kv,
-                    movie.device,
+                    movie.device, critical=critical,
                 )
                 weighted = spectrum * filt
                 sum_fft += weighted
                 sum_squares += filt.square()
-                output_for_writer = torch.fft.irfft2(
-                    weighted, s=(output_height, output_width)
-                )
+                if writer is not None:
+                    output_for_writer = torch.fft.irfft2(
+                        weighted, s=(output_height, output_width)
+                    )
             elif first_frame <= i + 1 <= last_frame:
                 sum_fft += spectrum
 
@@ -3349,7 +3607,7 @@ def make_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"unbend_pytorch_v2 EER {EER_SUPPORT_VERSION}")
+    parser.add_argument("--version", action="version", version=f"unbend_pytorch_v2_fast EER {EER_SUPPORT_VERSION}")
     parser.add_argument(
         "input",
         help=(
@@ -3459,6 +3717,16 @@ def make_parser() -> argparse.ArgumentParser:
         help="Print a parent-process batch progress line every N completed movies; 0 disables",
     )
 
+    parser.add_argument(
+        "--reuse-frames", action=argparse.BooleanOptionalAction, default=True,
+        help="Cache CUDA TIFF frames at bin 1 for raw patch correction if memory permits. "
+             "Use --no-reuse-frames for the lowest peak memory.",
+    )
+    parser.add_argument(
+        "--cuda-warp", action=argparse.BooleanOptionalAction, default=True,
+        help="Use optional CuPy/NVRTC for CUDA cisTEM scan-line interpolation. "
+             "--no-cuda-warp retains the PyTorch implementation.",
+    )
     parser.add_argument(
         "--tiff-decoder",
         choices=("auto", "nvtiff", "cpu"),
@@ -3658,7 +3926,9 @@ def make_parser() -> argparse.ArgumentParser:
 
 
 def run_single(args: argparse.Namespace) -> int:
-    """Run the original v2 algorithm for exactly one movie stack."""
+    """Run one movie per process at a time, as in the v2 scheduler."""
+    global _USE_CUDA_WARP
+    _USE_CUDA_WARP = getattr(args, "cuda_warp", True)
     torch.set_num_threads(args.cpu_threads)
     try:
         torch.set_num_interop_threads(1)
@@ -3734,6 +4004,24 @@ def run_single(args: argparse.Namespace) -> int:
         log("Preprocessing and Fourier binning")
         output_stack = build_output_stack(movie, output_height, output_width)
 
+        # At native resolution, output_stack is the exact preprocessed raw
+        # input. Global alignment mutates it, so retain a private copy only
+        # if there is ample memory for the copy and FFT workspaces.
+        raw_cache = None
+        if (getattr(args, "reuse_frames", True) and movie.kind == "tiff" and device.type == "cuda"
+                and args.patch_correction and args.warp_domain == "raw"
+                and (output_height, output_width) == (movie.height, movie.width)):
+            free, _ = torch.cuda.mem_get_info(device)
+            workspace = max(2 << 30, 16 * output_stack[0].nbytes * min(movie.n_frames, args.align_batch))
+            if free > 2 * output_stack.nbytes + workspace:
+                try:
+                    raw_cache = output_stack.clone()
+                    log(f"Reusing preprocessed TIFF frames ({output_stack.nbytes / 2**30:.2f} GiB CUDA cache)")
+                except torch.cuda.OutOfMemoryError:
+                    log("TIFF frame cache unavailable, continuing in streaming mode")
+            else:
+                log("Limited free CUDA memory, streaming TIFF frames")
+
         log("Full-frame motion correction")
         globally_aligned, global_x, global_y = global_align(
             output_stack,
@@ -3749,7 +4037,7 @@ def run_single(args: argparse.Namespace) -> int:
             args.mask_central_cross,
             args.vertical_mask_size,
             args.horizontal_mask_size,
-            batch_size=args.align_batch,
+            batch_size=args.align_batch, need_aligned=not args.patch_correction,
         )
 
         del output_stack
@@ -3776,6 +4064,7 @@ def run_single(args: argparse.Namespace) -> int:
             log(f"Patch geometry: {nx} x {ny}, patch box {patch_size} px")
             patch_grid_shape = (nx, ny)
 
+            del globally_aligned
             # unbend.cpp forms the patch source from raw_image_stack after the
             # full-frame Fourier PhaseShift and then Fourier-resizes it to the
             # output/image_stack dimensions before ClipInto().  Build that stack
@@ -3787,12 +4076,9 @@ def run_single(args: argparse.Namespace) -> int:
                 output_width,
                 global_x,
                 global_y,
+                raw_cache=raw_cache,
             )
 
-            # The old globally_aligned stack is no longer the source used for
-            # patch fitting.  For output-domain final warping, use the new
-            # patch-source stack because it matches the local model source.
-            del globally_aligned
             release_memory(device)
 
             local_model, patch_x, patch_y, bad_patches = fit_patch_motion_model(
@@ -3865,7 +4151,9 @@ def run_single(args: argparse.Namespace) -> int:
             args.warp_domain,
             args.warp_mode,
             args.save_aligned_frames,
+            shifted_raw_cache=raw_cache,
         )
+        del raw_cache
         final_sum_np = final_sum.detach().cpu().numpy()
         write_mrc_image(args.output, final_sum_np, output_pixel_size)
 
