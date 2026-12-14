@@ -1,6 +1,6 @@
 # pytorch_cryoEM
 
-pytorch implementation (by ChatGPT 5.5, 5.6, and 6) of many cryo-EM softwares. Right now all softwares come from the Grigorieff Lab.
+pytorch implementation (by ChatGPT 5.5, 5.6, 6 Astra, 6.2 Astra and 6.3 Astra) of many cryo-EM softwares. Right now all softwares come from the Grigorieff Lab.
 
 ## Required libraries
 
@@ -22,7 +22,11 @@ For relion-pytorch, starfile, pandas, scipy are needed.
 
 3. The pytorch-implementation of cisTEM-simulate is here: https://github.com/homurachan/cisTEM_simulate_pytorch
 
-4. The pytorch-implementation of [SIRM-RELION](https://github.com/homurachan/SIRM_RELION): [relion_torch_v0.7.2rc15.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.7.2rc15.zip)
+4. The pytorch-implementation of [SIRM-RELION](https://github.com/homurachan/SIRM_RELION): [relion_torch_v0.8.0.zip](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.8.0.zip)
+
+## Update 20261214
+
+Update the [relion_pytorch_0.8.0](https://github.com/homurachan/pytorch_cryoEM/blob/main/relion_torch_v0.8.0.zip) . It is on average 50% ~ 200% faster than the previous version, the Particle Subtraction included.
 
 ## Update 20261204
 
